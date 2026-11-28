@@ -20,7 +20,22 @@ const DEFAULTS = {
   queueEnabled: false,
   queueMax: 10,
   queueMaxWaitMinutes: 10,
+  voiceEngine: "browser",
 }
+
+describe("voiceEngine setting", () => {
+  it("defaults to browser and falls back to browser on bad values", () => {
+    expect(resolveVoiceSettings({}).voiceEngine).toBe("browser")
+    expect(resolveVoiceSettings({ voice: { voiceEngine: "nuance" } }).voiceEngine).toBe("nuance")
+    expect(resolveVoiceSettings({ voice: { voiceEngine: "browser" } }).voiceEngine).toBe("browser")
+    expect(resolveVoiceSettings({ voice: { voiceEngine: "robot" } }).voiceEngine).toBe("browser")
+  })
+  it("admin writes accept only browser or nuance", () => {
+    expect(voiceSettingsInputSchema.safeParse({ voiceEngine: "nuance" }).success).toBe(true)
+    expect(voiceSettingsInputSchema.safeParse({ voiceEngine: "browser" }).success).toBe(true)
+    expect(voiceSettingsInputSchema.safeParse({ voiceEngine: "robot" }).success).toBe(false)
+  })
+})
 
 describe("waiting line settings", () => {
   it("defaults: off, 10 in line, 10 minutes", () => {

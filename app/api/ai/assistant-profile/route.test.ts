@@ -18,7 +18,7 @@ describe("assistant-profile route", () => {
   it("assistant_profile_returns_default_name_cached", async () => {
     const res = await route.GET()
     expect(res.status).toBe(200)
-    expect(await res.json()).toEqual({ name: "DATAGOD AI", audiences: ALL_ON, voice: VOICE_OFF })
+    expect(await res.json()).toEqual({ name: "DATAGOD AI", audiences: ALL_ON, voice: VOICE_OFF, voiceEngine: "browser" })
     expect(res.headers.get("Cache-Control")).toBe("public, max-age=60")
     expect(Object.keys(route).sort()).toEqual(["GET", "dynamic"])
     expect(route.dynamic).toBe("force-dynamic")
@@ -27,7 +27,12 @@ describe("assistant-profile route", () => {
   it("profile_returns_audiences", async () => {
     h.value = { assistant_name: "Kofi Bot", tone: "fun", max_tool_steps: 5, anthropic_api_key: "sk-secret", audiences: { admins: true, signedIn: true, shopVisitors: false, publicVisitors: true } }
     const body = await (await route.GET()).json()
-    expect(body).toEqual({ name: "Kofi Bot", audiences: { admins: true, signedIn: true, shopVisitors: false, publicVisitors: true }, voice: VOICE_OFF })
+    expect(body).toEqual({ name: "Kofi Bot", audiences: { admins: true, signedIn: true, shopVisitors: false, publicVisitors: true }, voice: VOICE_OFF, voiceEngine: "browser" })
+  })
+
+  it("returns the configured voice engine", async () => {
+    h.value = { voice: { voiceEngine: "nuance" } }
+    expect((await (await route.GET()).json()).voiceEngine).toBe("nuance")
   })
 
   it("voice availability follows master switch + audience", async () => {
@@ -45,6 +50,6 @@ describe("assistant-profile route", () => {
 
   it("read error falls back to defaults", async () => {
     h.fail = true
-    expect(await (await route.GET()).json()).toEqual({ name: "DATAGOD AI", audiences: ALL_ON, voice: VOICE_OFF })
+    expect(await (await route.GET()).json()).toEqual({ name: "DATAGOD AI", audiences: ALL_ON, voice: VOICE_OFF, voiceEngine: "browser" })
   })
 })

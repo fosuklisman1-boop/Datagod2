@@ -26,7 +26,7 @@ export async function GET() {
     admin: voiceAvailable(voice, "admin"),
   }
   return NextResponse.json(
-    { name: settings.name, audiences: settings.audiences, voice: voiceAvail },
+    { name: settings.name, audiences: settings.audiences, voice: voiceAvail, voiceEngine: voice.voiceEngine },
     { headers: { "Cache-Control": "public, max-age=60" } }
   )
 }

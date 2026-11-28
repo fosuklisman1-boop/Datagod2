@@ -165,6 +165,22 @@ export function VoiceCard({ draft, onChange }: { draft: VoiceDraft; onChange: (d
           <Switch id="voice-enabled" checked={s.enabled} onCheckedChange={(v) => setS({ enabled: v })} />
         </div>
 
+        <div className="space-y-1 rounded-xl border border-border p-3">
+          <Label htmlFor="voice-engine" className="text-sm font-medium">Voice call button uses</Label>
+          <select
+            id="voice-engine"
+            value={s.voiceEngine}
+            onChange={(e) => setS({ voiceEngine: e.target.value === "nuance" ? "nuance" : "browser" })}
+            className="flex h-9 w-full max-w-sm rounded-md border border-input bg-background px-3 text-sm"
+          >
+            <option value="browser">Phone&apos;s own voice (free)</option>
+            <option value="nuance">Nuance persona (uses credits)</option>
+          </select>
+          <p className="text-xs text-muted-foreground">
+            The phone&apos;s own voice uses the device&apos;s speech recognition and speaker: no credits, no call limits. Video calls always use Nuance.
+          </p>
+        </div>
+
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <ul className="divide-y divide-border rounded-xl border border-border">
             {AUDIENCE_ROWS.map((r) => (

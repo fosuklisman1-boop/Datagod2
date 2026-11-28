@@ -16,7 +16,11 @@ export interface VoiceSettings {
   queueEnabled: boolean // a waiting line when every call slot is taken; off = "busy"
   queueMax: number // 1..100 callers waiting at once
   queueMaxWaitMinutes: number // 1..60: a longer estimated wait is refused as busy
+  voiceEngine: VoiceEngine // what the Voice call button uses: the phone's own voice (free) or the Nuance persona (credits)
 }
+
+export type VoiceEngine = "browser" | "nuance"
+export const VOICE_ENGINES = ["browser", "nuance"] as const
 
 export const VOICE_PERSONA_IDS = ["sam", "sonia", "mira"] as const
 const AUDIENCES = ["public", "storefront", "dashboard", "admin"] as const
@@ -35,6 +39,7 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   queueEnabled: false,
   queueMax: 10,
   queueMaxWaitMinutes: 10,
+  voiceEngine: "browser",
 }
 
 const dailyCap = z.number().int().min(0).max(50)
@@ -55,6 +60,7 @@ export const voiceSettingsInputSchema = z.object({
   queueEnabled: z.boolean(),
   queueMax: z.number().int().min(1).max(100),
   queueMaxWaitMinutes: z.number().int().min(1).max(60),
+  voiceEngine: z.enum(VOICE_ENGINES),
 }).partial().strict()
 
 export type VoiceSettingsInput = z.infer<typeof voiceSettingsInputSchema>
@@ -87,6 +93,7 @@ export function resolveVoiceSettings(cfg: unknown): VoiceSettings {
     queueEnabled: v.queueEnabled === true,
     queueMax: intIn(v.queueMax, 1, 100, D.queueMax),
     queueMaxWaitMinutes: intIn(v.queueMaxWaitMinutes, 1, 60, D.queueMaxWaitMinutes),
+    voiceEngine: v.voiceEngine === "nuance" ? "nuance" : "browser",
   }
 }
 
