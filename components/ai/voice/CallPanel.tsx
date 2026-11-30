@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react"
 import { Mic, MicOff, PhoneOff, Sparkles } from "lucide-react"
 import { DraftCard } from "@/components/ai/DraftCard"
+import { BROWSER_PRIVACY_NOTE, BROWSER_STARTING_TEXT } from "@/lib/ai-voice/voice-engine"
 import type { useVoiceCall } from "./useVoiceCall"
 
 export type VoiceCall = ReturnType<typeof useVoiceCall>
@@ -19,6 +20,7 @@ function formatLeft(s: number): string {
 /** `getToken` is the signed-in widgets' token getter (the one they hand their own DraftCards). Guest widgets omit it and show no Confirm card. */
 export function CallPanel({ call, name, getToken }: { call: VoiceCall; name: string; getToken?: () => Promise<string> }) {
   const live = call.state === "live"
+  const browserVoice = call.engine === "browser"
   const logRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const el = logRef.current
@@ -58,12 +60,15 @@ export function CallPanel({ call, name, getToken }: { call: VoiceCall; name: str
               <p className="font-medium text-foreground">{name}</p>
               {call.secondsLeft !== null && <p>{formatLeft(call.secondsLeft)} left</p>}
             </>
+          ) : browserVoice ? (
+            <p className="font-medium text-foreground">{BROWSER_STARTING_TEXT}</p>
           ) : (
             <>
               <p className="font-medium text-foreground">Connecting… this can take up to 30 seconds</p>
               {call.slow && <p className="mt-1">Still trying. A VPN or data saver can block calls.</p>}
             </>
           )}
+          {browserVoice && <p className="mt-1">{BROWSER_PRIVACY_NOTE}</p>}
         </div>
 
         <div className="flex items-center gap-4">

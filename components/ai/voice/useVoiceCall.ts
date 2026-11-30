@@ -12,7 +12,14 @@ import {
 } from "@/lib/ai-voice/call-controller"
 import { getCallTurnstileToken } from "./turnstile-token"
 import { createChatRelay } from "@/lib/ai-voice/chat-relay"
-import { createBrowserVoice, isBrowserVoiceSupported, type RecognitionLike, type SynthLike } from "@/lib/ai-voice/browser-voice"
+import {
+  createBrowserVoice,
+  isBrowserVoiceSupported,
+  type BrowserRelay,
+  type RecognitionLike,
+  type RelaySink,
+  type SynthLike,
+} from "@/lib/ai-voice/browser-voice"
 import { chooseVoiceEngine, isIOSOrSafari, toCallSnapshot } from "@/lib/ai-voice/voice-engine"
 import { useAssistantProfile } from "../chat/useAssistantName"
 
@@ -59,21 +66,21 @@ export function useVoiceCall(opts: UseVoiceCallOptions) {
 
   // Free browser voice (📞 when the admin chose "browser" and this browser can do speech). No Nuance, no credits.
   const [browserVoice] = useState(() => {
-    let bv: ReturnType<typeof createBrowserVoice> | null = null
-    // A fresh relay per question so it always uses the widget's current context, shop and auth.
-    const relay = {
-      ask: (history: Turn[]) =>
+    // A fresh relay per question so it always uses the widget's current context, shop and auth. Its side effects go
+    // to that question's sink, which drops them once the question is stale (newer turn, timeout, hang-up).
+    const relay: BrowserRelay = {
+      ask: (history: Turn[], signal: AbortSignal, sink: RelaySink) =>
         createChatRelay({
           context: optsRef.current.context,
           shopSlug: optsRef.current.shopSlug,
           authHeader: async () => optsRef.current.authHeader?.(),
           conversationKey: () => optsRef.current.conversationKey?.() ?? null,
-          onCards: (c) => bv?.receiveCards(c),
-          onCheckoutPrefill: (d) => bv?.receivePrefill(d),
-          onActionButtons: (b) => bv?.receiveButtons(b),
-        }).ask(history),
+          onCards: (c) => sink.cards(c),
+          onCheckoutPrefill: (d) => sink.prefill(d),
+          onActionButtons: (b) => sink.buttons(b),
+        }).ask(history, signal),
     }
-    bv = createBrowserVoice({
+    return createBrowserVoice({
       recognition: () => {
         if (typeof window === "undefined") return null
         const w = window as unknown as { SpeechRecognition?: new () => RecognitionLike; webkitSpeechRecognition?: new () => RecognitionLike }
@@ -87,7 +94,6 @@ export function useVoiceCall(opts: UseVoiceCallOptions) {
       onCheckoutPrefill: (d) => optsRef.current.onCheckoutPrefill?.(d),
       onActionButtons: (b) => optsRef.current.onActionButtons?.(b as unknown[]),
     })
-    return bv
   })
   const { voiceEngine } = useAssistantProfile()
   const [active, setActive] = useState<"browser" | "nuance">("nuance")
@@ -100,10 +106,11 @@ export function useVoiceCall(opts: UseVoiceCallOptions) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
 
-  // Attach media once the panel's elements exist.
+  // Attach Nuance media once the panel's elements exist (browser voice has no media elements).
   useEffect(() => {
+    if (active !== "nuance") return
     if (snap.state === "live" || snap.state === "starting") controller.setElements(videoRef.current, audioRef.current)
-  }, [snap.state, controller])
+  }, [active, snap.state, controller])
 
   // Leaving the page ends the call (either engine).
   useEffect(() => () => { controller.dispose(); browserVoice.dispose() }, [controller, browserVoice])
@@ -149,5 +156,5 @@ export function useVoiceCall(opts: UseVoiceCallOptions) {
     [controller, browserVoice],
   )
 
-  return { ...snap, blocked, videoRef, audioRef, start, hangUp, isActive, toggleMute, cardOutcome }
+  return { ...snap, engine: active, blocked, videoRef, audioRef, start, hangUp, isActive, toggleMute, cardOutcome }
 }

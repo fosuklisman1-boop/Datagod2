@@ -1,26 +1,55 @@
 // Free "browser voice" call: the device's own SpeechRecognition + speechSynthesis talk to the existing Clings chat
-// (via the same ChatRelay the Nuance call uses). React-free: every browser API is injected so it is unit-testable.
+// (via the same /api/ai/chat relay the Nuance call uses). React-free: every browser API is injected so it is unit-testable.
 // listen -> a pause ends the user's turn -> relay.ask -> speak the answer -> listen again (barge-in stops the speech).
-// Nothing here talks to Nuance: no token, no call rows, no caps. The chat route's own rate limit applies.
+// Nothing here talks to Nuance: no token, no call rows, no caps. The chat route's own rate limit applies, and the call
+// itself ends after IDLE_MS without a user turn or MAX_CALL_MS in total.
 import type { RelayCard } from "./chat-relay"
-import { CARD_COMMENTARY, FAILURE_COMMENTARY, PREFILL_COMMENTARY, type ChatRelay } from "./call-session"
+import { CARD_COMMENTARY, FAILURE_COMMENTARY, PREFILL_COMMENTARY } from "./call-session"
 import { toVoiceText } from "./mask"
 import type { Turn } from "./transcript"
 
 export const MIC_MESSAGE = "Allow the microphone to call."
 export const NO_MIC_MESSAGE = "No microphone was found."
-export const OFFLINE_MESSAGE = "Voice needs an internet connection. You can keep chatting here."
 export const UNSUPPORTED_MESSAGE = "Voice calls aren't available on this browser. You can keep chatting here."
 export const BROKEN_MESSAGE = "Voice isn't working on this browser. You can keep chatting here."
+/** Spoken before the call hangs itself up (idle or too long), then shown as the end message. */
+export const END_LINE = "I'll end the call now. You can keep chatting here."
 
 /** A final result followed by this much quiet ends the user's turn. */
 export const SILENCE_MS = 1200
 export const RELAY_TIMEOUT_MS = 45_000
+/** No user turn for this long ends the call (owner decision D4). */
+export const IDLE_MS = 120_000
+/** Longest browser-voice call (owner decision D4). */
+export const MAX_CALL_MS = 900_000
+/** Recognition that never starts (mic prompt ignored, engine stuck) ends the call with MIC_MESSAGE. */
+export const START_TIMEOUT_MS = 20_000
 /** Longest answer spoken aloud; the full text always stays in the captions. */
 export const MAX_SPOKEN_CHARS = 600
+/** Speech is queued in chunks of whole sentences up to about this long (long utterances get cut off in Chrome). */
+export const SPEECH_CHUNK_CHARS = 180
 const RESTART_DELAY_MS = 250
+/** A recognition session shorter than this (or one that never started) counts toward the restart breaker. */
 const RAPID_RESTART_MS = 500
-const MAX_RAPID_RESTARTS = 5
+const MAX_EMPTY_RESTARTS = 5
+/** The closing line ends the call even if the speech engine never reports its end. */
+const CLOSE_FALLBACK_MS = 8000
+/** Share of heard words found in what Clings is saying for a result to count as her own voice. */
+const ECHO_RATIO = 0.6
+
+/** Per-question side effects from the chat hand-off. Calls from a stale question are ignored. */
+export interface RelaySink {
+  cards(found: RelayCard[]): void
+  prefill(data: unknown): void
+  buttons(buttons: unknown[]): void
+}
+export interface BrowserRelay {
+  ask(
+    history: Turn[],
+    signal: AbortSignal,
+    sink: RelaySink,
+  ): Promise<{ text: string; cards: Array<{ id: string; summary: string }>; prefilled?: boolean }>
+}
 
 export interface RecognitionResultLike {
   readonly isFinal: boolean
@@ -65,7 +94,8 @@ export interface SynthLike {
 }
 
 export type BrowserVoiceState = "idle" | "starting" | "live" | "ended"
-export type VoiceTurn = Turn & { interrupted?: boolean }
+/** `content` is the caption (always the full answer); `historyContent` is what the model is told was said after a barge-in. */
+export type VoiceTurn = Turn & { interrupted?: boolean; historyContent?: string }
 
 export interface BrowserVoiceSnapshot {
   state: BrowserVoiceState
@@ -80,15 +110,15 @@ export interface BrowserVoiceSnapshot {
 export interface BrowserVoiceDeps {
   recognition: () => RecognitionLike | null
   synth: SynthLike | null
-  relay: ChatRelay
+  relay: BrowserRelay
   assistantName: () => string
   lang?: string
   /** Defaults to `new SpeechSynthesisUtterance(text)`. */
   createUtterance?: (text: string) => UtteranceLike
   onCallEnded?: (turns: Turn[], cards: RelayCard[]) => void
-  /** The storefront order form data from a hand-off (relay -> receivePrefill). */
+  /** The storefront order form data from a hand-off (relay -> sink.prefill), current question only. */
   onCheckoutPrefill?: (data: unknown) => void
-  /** Quick-action buttons from a hand-off (relay -> receiveButtons). */
+  /** Quick-action buttons from a hand-off (relay -> sink.buttons), current question only. */
   onActionButtons?: (buttons: unknown[]) => void
   setTimeout?: (fn: () => void, ms: number) => unknown
   clearTimeout?: (h: unknown) => void
@@ -116,6 +146,43 @@ export function toSpokenText(text: string, max = MAX_SPOKEN_CHARS): string {
   if (sentenceEnd > max * 0.5) return slice.slice(0, sentenceEnd + 1)
   const space = slice.lastIndexOf(" ")
   return (space > 0 ? slice.slice(0, space) : slice).trimEnd()
+}
+
+/** Whole sentences grouped into chunks of up to SPEECH_CHUNK_CHARS (a single longer sentence is its own chunk). */
+export function splitForSpeech(text: string, max = SPEECH_CHUNK_CHARS): string[] {
+  const s = text.replace(/\s+/g, " ").trim()
+  if (!s) return []
+  const sentences = s.split(/(?<=[.!?])\s+/)
+  const chunks: string[] = []
+  let cur = ""
+  for (const sentence of sentences) {
+    if (cur && cur.length + 1 + sentence.length > max) {
+      chunks.push(cur)
+      cur = sentence
+    } else {
+      cur = cur ? `${cur} ${sentence}` : sentence
+    }
+  }
+  if (cur) chunks.push(cur)
+  return chunks
+}
+
+const words = (s: string) =>
+  s
+    .toLowerCase()
+    .replace(/['’]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(" ")
+    .filter(Boolean)
+
+/** The recogniser heard Clings herself: at least ECHO_RATIO of the heard words are in what she is saying. */
+export function isEcho(heard: string, speaking: string): boolean {
+  const h = words(heard)
+  if (h.length === 0) return false
+  const said = new Set(words(speaking))
+  if (said.size === 0) return false
+  const inSpeech = h.filter((w) => said.has(w)).length
+  return inSpeech / h.length >= ECHO_RATIO
 }
 
 export function pickVoice(voices: VoiceLike[], lang: string): VoiceLike | null {
@@ -152,6 +219,8 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
 
   let gen = 0
   let finished = true
+  /** The closing line is being spoken: recognition is off, the call ends when the speech does. */
+  let closing = false
   let rec: RecognitionLike | null = null
   let turns: VoiceTurn[] = []
   let cards: RelayCard[] = []
@@ -160,14 +229,33 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
   let thinking = false
   let muted = false
   let askToken = 0
-  let silenceTimer: unknown = null
-  let restartTimer: unknown = null
-  let lastStartAt = 0
-  let rapidRestarts = 0
+  let inflight: AbortController | null = null
   let endMessage: string | undefined
   let state: BrowserVoiceState = "idle"
+
+  // timers
+  let silenceTimer: unknown = null
+  let restartTimer: unknown = null
+  let askTimer: unknown = null
+  let idleTimer: unknown = null
+  let maxTimer: unknown = null
+  let startTimer: unknown = null
+  let closeTimer: unknown = null
+
+  // restart breaker
+  let lastStartAt = 0
+  let startedSinceRestart = false
+  let emptyRestarts = 0
+
+  // speech queue
   let utt: UtteranceLike | null = null
+  let speechQueue: string[] = []
+  /** The whole text currently being spoken (all chunks), for echo detection. */
+  let speechText = ""
+  /** Chunks of the current speech already finished. */
+  let spokenDone = ""
   let spokenChars = 0
+  let afterSpeech: (() => void) | null = null
 
   function publish() {
     const pending = `${finalBuf} ${interim}`.trim()
@@ -186,21 +274,37 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
     listeners.forEach((l) => l())
   }
 
-  const clearSilence = () => {
-    if (silenceTimer !== null) {
-      clearT(silenceTimer)
-      silenceTimer = null
-    }
+  function clear(h: unknown): null {
+    if (h !== null) clearT(h)
+    return null
   }
-  const clearRestart = () => {
-    if (restartTimer !== null) {
-      clearT(restartTimer)
-      restartTimer = null
-    }
+  const clearSilence = () => (silenceTimer = clear(silenceTimer))
+  const clearRestart = () => (restartTimer = clear(restartTimer))
+
+  function abortInflight() {
+    askTimer = clear(askTimer)
+    const ac = inflight
+    inflight = null
+    ac?.abort()
+  }
+
+  function armIdle(my: number) {
+    idleTimer = clear(idleTimer)
+    idleTimer = setT(() => {
+      idleTimer = null
+      if (my !== gen || finished || closing) return
+      // Clings is still working on (or saying) an answer: that is not the caller being idle.
+      if (thinking || utt) return armIdle(my)
+      wrapUp()
+    }, IDLE_MS)
   }
 
   function cancelSpeech() {
     utt = null
+    speechQueue = []
+    speechText = ""
+    spokenDone = ""
+    spokenChars = 0
     try {
       synth?.cancel()
     } catch {
@@ -208,14 +312,19 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
     }
   }
 
-  function speak(text: string) {
-    if (!synth || !text.trim()) return
-    cancelSpeech()
+  function speakNext() {
+    const next = speechQueue.shift()
+    if (next === undefined || !synth) {
+      utt = null
+      speechText = ""
+      const after = afterSpeech
+      afterSpeech = null
+      after?.()
+      return
+    }
     const l = lang()
-    const u = deps.createUtterance
-      ? deps.createUtterance(text)
-      : (new SpeechSynthesisUtterance(text) as unknown as UtteranceLike)
-    u.text = text
+    const u = deps.createUtterance ? deps.createUtterance(next) : (new SpeechSynthesisUtterance(next) as unknown as UtteranceLike)
+    u.text = next
     u.lang = l
     u.rate = 1
     try {
@@ -226,10 +335,10 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
     spokenChars = 0
     utt = u
     const done = () => {
-      if (utt === u) {
-        utt = null
-        publish()
-      }
+      if (utt !== u) return // cancelled or replaced: never continue an old queue
+      spokenDone = spokenDone ? `${spokenDone} ${u.text}` : u.text
+      speakNext()
+      publish()
     }
     u.onend = done
     u.onerror = done
@@ -240,40 +349,80 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
       synth.speak(u)
     } catch {
       utt = null
+      speechQueue = []
+      speechText = ""
+      const after = afterSpeech
+      afterSpeech = null
+      after?.()
     }
   }
 
-  /** The user talked over Clings: stop the speech and keep what was already said. */
+  /** Speak `text` sentence-chunk by sentence-chunk; any earlier speech (and its queue) is cancelled. */
+  function speak(text: string) {
+    if (!synth || !text.trim()) return
+    cancelSpeech()
+    speechQueue = splitForSpeech(text)
+    speechText = text
+    speakNext()
+  }
+
+  /** The user talked over Clings: stop the speech; the model is told only what was already said. */
   function bargeIn() {
     const u = utt
-    const said = u ? u.text.slice(0, spokenChars).trim() : ""
+    const said = [spokenDone, u ? u.text.slice(0, spokenChars).trim() : ""].filter(Boolean).join(" ").trim()
     cancelSpeech()
     for (let i = turns.length - 1; i >= 0; i--) {
       if (turns[i].role === "assistant") {
-        turns[i] = { ...turns[i], interrupted: true, ...(said ? { content: `${said}…` } : {}) }
+        turns[i] = { ...turns[i], interrupted: true, ...(said ? { historyContent: `${said}…` } : {}) }
         break
       }
     }
   }
 
   async function ask(my: number) {
+    abortInflight() // a newer question: the older answer and its side effects are dropped
     thinking = true
     const token = ++askToken
+    const ac = new AbortController()
+    inflight = ac
     publish()
-    const history: Turn[] = turns.map((t) => ({ role: t.role, content: t.content }))
-    let timer: unknown
-    let res: Awaited<ReturnType<ChatRelay["ask"]>> | null = null
+    const current = () => my === gen && token === askToken && !finished && !ac.signal.aborted
+    const sink: RelaySink = {
+      cards(found) {
+        if (!current()) return
+        const known = new Set(cards.map((c) => c.id))
+        const fresh = found.filter((c) => !known.has(c.id))
+        if (fresh.length === 0) return
+        cards = [...cards, ...fresh]
+        publish()
+      },
+      prefill(data) {
+        if (current()) deps.onCheckoutPrefill?.(data)
+      },
+      buttons(b) {
+        if (current()) deps.onActionButtons?.(b)
+      },
+    }
+    const history: Turn[] = turns.map((t) => ({ role: t.role, content: t.historyContent ?? t.content }))
+    let res: Awaited<ReturnType<BrowserRelay["ask"]>> | null = null
     try {
-      const timeout = new Promise<never>((_, reject) => {
-        timer = setT(() => reject(new Error("relay timeout")), RELAY_TIMEOUT_MS)
+      const aborted = new Promise<never>((_, reject) => {
+        ac.signal.addEventListener("abort", () => reject(new Error("relay aborted")), { once: true })
       })
-      res = await Promise.race([deps.relay.ask(history), timeout])
+      askTimer = setT(() => {
+        askTimer = null
+        ac.abort() // timeout: the request is cancelled and anything it still sends is ignored
+      }, RELAY_TIMEOUT_MS)
+      res = await Promise.race([deps.relay.ask(history, ac.signal, sink), aborted])
     } catch {
       res = null
     } finally {
-      if (timer !== undefined) clearT(timer)
+      if (inflight === ac) {
+        askTimer = clear(askTimer)
+        inflight = null
+      }
     }
-    if (my !== gen || token !== askToken) return // hung up, or the user spoke again: this answer is stale
+    if (my !== gen || token !== askToken || finished || closing) return // hung up, or the user spoke again: stale
     thinking = false
     let caption: string
     let spoken: string
@@ -294,11 +443,13 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
 
   function endUserTurn(my: number) {
     clearSilence()
-    if (my !== gen || finished) return
+    if (my !== gen || finished || closing) return
     const text = `${finalBuf} ${interim}`.trim()
     finalBuf = ""
     interim = ""
     if (!text) return publish()
+    if (utt) bargeIn() // the caller took a turn while Clings was still talking
+    armIdle(my)
     const last = turns[turns.length - 1]
     // Spoke again before Clings answered: one user turn, one question.
     if (last && last.role === "user") turns[turns.length - 1] = { ...last, content: `${last.content} ${text}` }
@@ -306,12 +457,7 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
     void ask(my)
   }
 
-  function finish(message?: string) {
-    if (finished) return
-    gen++
-    finished = true
-    clearSilence()
-    clearRestart()
+  function detachRecognition() {
     const r = rec
     rec = null
     if (r) {
@@ -322,6 +468,26 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
         // noop
       }
     }
+  }
+
+  function clearAllTimers() {
+    clearSilence()
+    clearRestart()
+    idleTimer = clear(idleTimer)
+    maxTimer = clear(maxTimer)
+    startTimer = clear(startTimer)
+    closeTimer = clear(closeTimer)
+  }
+
+  function finish(message?: string) {
+    if (finished) return
+    gen++
+    finished = true
+    closing = false
+    afterSpeech = null
+    clearAllTimers()
+    abortInflight()
+    detachRecognition()
     cancelSpeech()
     thinking = false
     finalBuf = ""
@@ -334,14 +500,37 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
     if (settled.length > 0 || cards.length > 0) deps.onCallEnded?.(settled, cards)
   }
 
+  /** Idle or too long: stop listening, say the closing line, then end the call with it. */
+  function wrapUp() {
+    if (finished || closing) return
+    closing = true
+    clearAllTimers()
+    abortInflight()
+    detachRecognition()
+    thinking = false
+    finalBuf = ""
+    interim = ""
+    turns.push({ role: "assistant", content: END_LINE })
+    closeTimer = setT(() => {
+      closeTimer = null
+      finish(END_LINE)
+    }, CLOSE_FALLBACK_MS)
+    cancelSpeech()
+    afterSpeech = () => finish(END_LINE)
+    speak(END_LINE)
+    if (!finished) publish()
+  }
+
   function scheduleRestart(my: number) {
-    if (now() - lastStartAt < RAPID_RESTART_MS) rapidRestarts++
-    else rapidRestarts = 0
-    if (rapidRestarts >= MAX_RAPID_RESTARTS) return finish(BROKEN_MESSAGE)
+    // A session that never started, or ended at once, with no result since: the engine may be broken.
+    const quick = !startedSinceRestart || now() - lastStartAt < RAPID_RESTART_MS
+    emptyRestarts = quick ? emptyRestarts + 1 : 0
+    startedSinceRestart = false
+    if (emptyRestarts >= MAX_EMPTY_RESTARTS) return finish(BROKEN_MESSAGE)
     clearRestart()
     restartTimer = setT(() => {
       restartTimer = null
-      if (my !== gen || finished || muted || !rec) return
+      if (my !== gen || finished || closing || muted || !rec) return
       try {
         rec.start()
       } catch {
@@ -352,36 +541,42 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
 
   function attach(r: RecognitionLike, my: number) {
     r.onstart = () => {
-      if (my !== gen || finished) return
+      if (my !== gen || finished || closing) return
       lastStartAt = now()
+      startedSinceRestart = true
       if (state === "starting") {
         state = "live"
-        const greeting = `Hi, I'm ${deps.assistantName()}. How can I help?`
-        turns.push({ role: "assistant", content: greeting })
-        speak(greeting)
+        startTimer = clear(startTimer)
         publish()
       }
     }
     r.onresult = (e) => {
-      if (my !== gen || finished || muted) return
+      if (my !== gen || finished || closing || muted) return
+      emptyRestarts = 0
+      const speakingNow = !!utt || !!synth?.speaking
       let interimPart = ""
+      let heardCaller = false
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const res = e.results[i]
         const t = res?.[0]?.transcript ?? ""
+        // Her own voice coming back through the mic: not the caller.
+        if (speakingNow && isEcho(t, speechText)) continue
+        if (t.trim()) heardCaller = true
         if (res?.isFinal) finalBuf = `${finalBuf} ${t}`.trim()
         else interimPart += t
       }
       interim = interimPart.trim()
       clearSilence()
+      if (heardCaller) armIdle(my)
       const text = `${finalBuf} ${interim}`.trim()
       if (!text) return publish()
-      if (wordCount(text) >= 2 && (utt || synth?.speaking)) bargeIn()
+      if (speakingNow && utt && wordCount(interim) >= 2) bargeIn()
       // Last result final and nothing still being said: a quiet moment ends the turn.
       if (!interim && finalBuf) silenceTimer = setT(() => endUserTurn(my), SILENCE_MS)
       publish()
     }
     r.onerror = (e) => {
-      if (my !== gen || finished) return
+      if (my !== gen || finished || closing) return
       switch (e.error) {
         case "not-allowed":
         case "service-not-allowed":
@@ -389,13 +584,13 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
         case "audio-capture":
           return finish(NO_MIC_MESSAGE)
         case "network":
-          return finish(OFFLINE_MESSAGE)
+          return finish(BROKEN_MESSAGE)
         default:
           return // no-speech, aborted, ...: keep listening; "end" restarts
       }
     }
     r.onend = () => {
-      if (my !== gen || finished) return
+      if (my !== gen || finished || closing) return
       if (finalBuf || interim) endUserTurn(my) // the engine stopped mid-turn: send what we have
       if (state === "live" && !muted) scheduleRestart(my)
     }
@@ -410,10 +605,13 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
     interim = ""
     thinking = false
     muted = false
+    closing = false
     askToken++
-    rapidRestarts = 0
+    emptyRestarts = 0
+    startedSinceRestart = false
     lastStartAt = 0
     endMessage = undefined
+    afterSpeech = null
     utt = null
     finished = false
     state = "starting"
@@ -427,12 +625,27 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
     r.lang = lang()
     rec = r
     attach(r, my)
+    startTimer = setT(() => {
+      startTimer = null
+      if (my === gen && !finished && state === "starting") finish(MIC_MESSAGE)
+    }, START_TIMEOUT_MS)
+    maxTimer = setT(() => {
+      maxTimer = null
+      if (my === gen) wrapUp()
+    }, MAX_CALL_MS)
+    armIdle(my)
     publish()
     try {
       r.start()
     } catch {
-      finish(MIC_MESSAGE)
+      return finish(MIC_MESSAGE)
     }
+    if (my !== gen || finished) return
+    // Spoken here, synchronously in the tap that started the call: iOS only lets a user gesture unlock speech.
+    const greeting = `Hi, I'm ${deps.assistantName()}. How can I help?`
+    turns.push({ role: "assistant", content: greeting })
+    speak(greeting)
+    publish()
   }
 
   function hangUp() {
@@ -440,7 +653,7 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
   }
 
   function toggleMute() {
-    if (state !== "live" || finished) return
+    if (state !== "live" || finished || closing) return
     muted = !muted
     const r = rec
     if (muted) {
@@ -457,14 +670,15 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
       try {
         r?.start()
       } catch {
-        // noop
+        // Still settling from the abort ("already started"): try again shortly; a later onend also restarts.
+        scheduleRestart(gen)
       }
     }
     publish()
   }
 
   function onCardOutcome(o: { summary: string; outcome: keyof typeof CARD_OUTCOME_LINE }) {
-    if (finished || state !== "live") return
+    if (finished || closing || state !== "live") return
     const line = CARD_OUTCOME_LINE[o.outcome]
     turns.push({ role: "assistant", content: line })
     speak(line)
@@ -483,21 +697,6 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
     hangUp,
     toggleMute,
     onCardOutcome,
-    /** The relay found full card data: keep it for the panel (deduped by id). */
-    receiveCards(found: RelayCard[]) {
-      if (finished) return
-      const known = new Set(cards.map((c) => c.id))
-      const fresh = found.filter((c) => !known.has(c.id))
-      if (fresh.length === 0) return
-      cards = [...cards, ...fresh]
-      publish()
-    },
-    receivePrefill(data: unknown) {
-      if (!finished) deps.onCheckoutPrefill?.(data)
-    },
-    receiveButtons(buttons: unknown[]) {
-      if (!finished) deps.onActionButtons?.(buttons)
-    },
     /** The page is being hidden or closed: stop listening and speaking now. */
     pageHide: hangUp,
     /** Component unmounted: end the call (mic and speaker off). */

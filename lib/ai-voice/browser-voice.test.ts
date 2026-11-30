@@ -4,12 +4,20 @@ import {
   isBrowserVoiceSupported,
   pickVoice,
   toSpokenText,
+  isEcho,
+  splitForSpeech,
   MIC_MESSAGE,
+  BROKEN_MESSAGE,
+  END_LINE,
   UNSUPPORTED_MESSAGE,
   SILENCE_MS,
   RELAY_TIMEOUT_MS,
+  IDLE_MS,
+  MAX_CALL_MS,
+  START_TIMEOUT_MS,
   type RecognitionLike,
   type RecognitionEventLike,
+  type RelaySink,
   type SynthLike,
   type UtteranceLike,
 } from "./browser-voice"
@@ -26,9 +34,17 @@ class FakeRec implements RecognitionLike {
   onend: (() => void) | null = null
   starts = 0
   aborts = 0
+  /** false: start() does not fire onstart (the engine is slow, or never starts). */
+  autoStart = true
+  /** Next start() throws (e.g. "already started" while an abort is still settling). */
+  throwOnStart = false
   start() {
     this.starts++
-    this.onstart?.()
+    if (this.throwOnStart) {
+      this.throwOnStart = false
+      throw new Error("InvalidStateError")
+    }
+    if (this.autoStart) this.onstart?.()
   }
   stop() {}
   abort() {
@@ -95,19 +111,25 @@ const flush = async () => {
 }
 
 type Answer = { text: string; cards: Array<{ id: string; summary: string }>; prefilled?: boolean }
-function setup(opts: { answer?: () => Promise<Answer> } = {}) {
+function setup(opts: { answer?: () => Promise<Answer>; autoStart?: boolean } = {}) {
   const rec = new FakeRec()
+  if (opts.autoStart === false) rec.autoStart = false
   const synth = new FakeSynth()
   const timers = makeTimers()
   const asks: Turn[][] = []
+  const signals: AbortSignal[] = []
+  const sinks: RelaySink[] = []
   const relay = {
-    ask: vi.fn((h: Turn[]) => {
+    ask: vi.fn((h: Turn[], signal: AbortSignal, sink: RelaySink) => {
       asks.push(h.map((x) => ({ ...x })))
+      signals.push(signal)
+      sinks.push(sink)
       return (opts.answer ?? (async () => ({ text: "Sure thing.", cards: [] })))()
     }),
   }
   const ended: Array<[Turn[], unknown[]]> = []
   const prefills: unknown[] = []
+  const buttons: unknown[] = []
   const bv = createBrowserVoice({
     recognition: () => rec,
     synth,
@@ -117,12 +139,16 @@ function setup(opts: { answer?: () => Promise<Answer> } = {}) {
     createUtterance: (text) => ({ text, lang: "", rate: 0, voice: null, onend: null, onerror: null, onboundary: null }),
     onCallEnded: (t, c) => ended.push([t, c]),
     onCheckoutPrefill: (d) => prefills.push(d),
+    onActionButtons: (b) => buttons.push(b),
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
     now: timers.now,
   })
-  return { rec, synth, timers, relay, asks, ended, prefills, bv }
+  return { rec, synth, timers, relay, asks, signals, sinks, ended, prefills, buttons, bv }
 }
+
+const CARD = { id: "d1", summary: "Buy data. Amount GHS 5", display: {}, expires_at: "", warnings: [] }
+const GREETING = "Hi, I'm Clings. How can I help?"
 
 /** The user says something and then goes quiet: the turn is sent. */
 async function userSays(ctx: ReturnType<typeof setup>, text: string) {
@@ -221,10 +247,10 @@ describe("createBrowserVoice", () => {
   })
 
   it("cards: speaks the card commentary with the summary and keeps cards in the snapshot", async () => {
-    const card = { id: "d1", summary: "Buy data. Amount GHS 5", display: {}, expires_at: "", warnings: [] }
+    const card = CARD
     const c = setup()
-    c.relay.ask.mockImplementationOnce(async () => {
-      c.bv.receiveCards([card])
+    c.relay.ask.mockImplementationOnce(async (_h: Turn[], _s: AbortSignal, sink: RelaySink) => {
+      sink.cards([card])
       return { text: "ignored", cards: [{ id: "d1", summary: card.summary }] }
     })
     c.bv.start()
@@ -378,10 +404,14 @@ describe("createBrowserVoice", () => {
   })
 
   it("cards survive the end of the call", async () => {
-    const card = { id: "d1", summary: "s", display: {}, expires_at: "", warnings: [] }
+    const card = CARD
     const c = setup()
+    c.relay.ask.mockImplementationOnce(async (_h: Turn[], _s: AbortSignal, sink: RelaySink) => {
+      sink.cards([card])
+      return { text: "", cards: [{ id: card.id, summary: card.summary }] }
+    })
     c.bv.start()
-    c.bv.receiveCards([card])
+    await userSays(c, "buy one gig")
     c.bv.hangUp()
     expect(c.bv.getSnapshot().cards).toEqual([card])
     expect(c.ended[0][1]).toEqual([card])
@@ -405,14 +435,287 @@ describe("createBrowserVoice", () => {
     expect(c.rec.starts).toBe(2)
   })
 
-  it("hand-off callbacks pass through while live and not after the call", () => {
+  it("hand-off callbacks pass through for the current question and not after the call", async () => {
+    let resolve!: (a: Answer) => void
+    const c = setup({ answer: () => new Promise<Answer>((r) => (resolve = r)) })
+    c.bv.start()
+    await userSays(c, "buy one gig")
+    c.sinks[0].prefill({ phone: "x" })
+    c.sinks[0].buttons([{ label: "Pay" }])
+    expect(c.prefills).toEqual([{ phone: "x" }])
+    expect(c.buttons).toEqual([[{ label: "Pay" }]])
+    c.bv.hangUp()
+    c.sinks[0].prefill({ phone: "y" })
+    expect(c.prefills).toHaveLength(1)
+    resolve({ text: "", cards: [] })
+    await flush()
+  })
+
+  describe("fix 1: stale relay side effects are dropped", () => {
+    it("(a) the user speaks again before the answer: the first answer's cards/prefill/buttons don't land; it was aborted", async () => {
+      const c = setup({ answer: () => new Promise<Answer>(() => {}) })
+      c.bv.start()
+      await userSays(c, "send ten cedis")
+      await userSays(c, "to kofi")
+      expect(c.signals[0].aborted).toBe(true)
+      expect(c.signals[1].aborted).toBe(false)
+      c.sinks[0].cards([CARD])
+      c.sinks[0].prefill({ id: "p" })
+      c.sinks[0].buttons([{ label: "x" }])
+      expect(c.bv.getSnapshot().cards).toEqual([])
+      expect(c.prefills).toEqual([])
+      expect(c.buttons).toEqual([])
+      c.sinks[1].cards([CARD])
+      expect(c.bv.getSnapshot().cards).toEqual([CARD])
+    })
+
+    it("(b) after the 45 s timeout a late card doesn't land; the request was aborted", async () => {
+      const c = setup({ answer: () => new Promise<Answer>(() => {}) })
+      c.bv.start()
+      await userSays(c, "hello there")
+      c.timers.advance(RELAY_TIMEOUT_MS)
+      await flush()
+      expect(c.signals[0].aborted).toBe(true)
+      expect(c.synth.spoken.at(-1)?.text).toBe(FAILURE_COMMENTARY)
+      c.sinks[0].cards([CARD])
+      c.sinks[0].prefill({ id: "p" })
+      expect(c.bv.getSnapshot().cards).toEqual([])
+      expect(c.prefills).toEqual([])
+    })
+
+    it("(c) hang up and start a new call: the old answer's card doesn't land; it was aborted", async () => {
+      const c = setup({ answer: () => new Promise<Answer>(() => {}) })
+      c.bv.start()
+      await userSays(c, "buy one gig")
+      c.bv.hangUp()
+      expect(c.signals[0].aborted).toBe(true)
+      c.bv.start()
+      c.sinks[0].cards([CARD])
+      c.sinks[0].buttons([{ label: "x" }])
+      expect(c.bv.getSnapshot().cards).toEqual([])
+      expect(c.buttons).toEqual([])
+    })
+  })
+
+  describe("fix 2: echo of Clings' own voice", () => {
+    it("is detected when most of the heard words are in what is being said", () => {
+      expect(isEcho("how can I help", GREETING)).toBe(true)
+      expect(isEcho("Hi I'm clings", GREETING)).toBe(true)
+      expect(isEcho("buy me one gig", GREETING)).toBe(false)
+      expect(isEcho("", GREETING)).toBe(false)
+      expect(isEcho("help me", "")).toBe(false)
+    })
+
+    it("results that echo the greeting neither barge in nor become a user turn", async () => {
+      const c = setup()
+      c.bv.start()
+      const before = c.synth.cancels
+      c.rec.say(["how can I help", false])
+      expect(c.synth.cancels).toBe(before)
+      expect(c.bv.getSnapshot().speaking).toBe("assistant")
+      c.rec.say(["how can I help", true])
+      c.timers.advance(SILENCE_MS)
+      await flush()
+      expect(c.relay.ask).not.toHaveBeenCalled()
+      expect(c.bv.getSnapshot().captions).toEqual([{ role: "assistant", content: GREETING }])
+    })
+
+    it("a non-echo interim still barges in", () => {
+      const c = setup()
+      c.bv.start()
+      const before = c.synth.cancels
+      c.rec.say(["buy data please", false])
+      expect(c.synth.cancels).toBe(before + 1)
+    })
+  })
+
+  it("fix 3: the greeting is spoken synchronously inside start(), before recognition has started", () => {
+    const c = setup({ autoStart: false })
+    c.bv.start()
+    expect(c.synth.spoken.map((u) => u.text)).toEqual([GREETING])
+    expect(c.bv.getSnapshot().state).toBe("starting")
+    c.rec.onstart?.()
+    expect(c.bv.getSnapshot().state).toBe("live")
+    expect(c.synth.spoken).toHaveLength(1)
+    expect(c.bv.getSnapshot().captions).toEqual([{ role: "assistant", content: GREETING }])
+  })
+
+  it("fix 10: a call stuck starting for 20 s ends with the microphone message", () => {
+    const c = setup({ autoStart: false })
+    c.bv.start()
+    c.timers.advance(START_TIMEOUT_MS - 1)
+    expect(c.bv.getSnapshot().state).toBe("starting")
+    c.timers.advance(1)
+    expect(c.bv.getSnapshot().state).toBe("ended")
+    expect(c.bv.getSnapshot().endMessage).toBe(MIC_MESSAGE)
+  })
+
+  describe("fix 5: restart breaker", () => {
+    it("onend firing again and again without onstart ends the call as broken", () => {
+      const c = setup()
+      c.bv.start()
+      c.rec.autoStart = false
+      for (let i = 0; i < 10 && c.bv.getSnapshot().state === "live"; i++) {
+        c.rec.onend?.()
+        c.timers.advance(250)
+      }
+      expect(c.bv.getSnapshot().state).toBe("ended")
+      expect(c.bv.getSnapshot().endMessage).toBe(BROKEN_MESSAGE)
+    })
+
+    it("a result between restarts resets the count", () => {
+      const c = setup()
+      c.bv.start()
+      c.rec.autoStart = false
+      for (let i = 0; i < 12; i++) {
+        c.rec.onend?.()
+        c.timers.advance(250)
+        if (i % 3 === 2) c.rec.say(["um", false])
+      }
+      expect(c.bv.getSnapshot().state).toBe("live")
+    })
+
+    it("a quiet caller whose sessions start and run normally is not cut off", () => {
+      const c = setup()
+      c.bv.start()
+      for (let i = 0; i < 10; i++) {
+        c.timers.advance(8000)
+        c.rec.onend?.()
+        c.timers.advance(250)
+      }
+      expect(c.bv.getSnapshot().state).toBe("live")
+    })
+  })
+
+  it("fix 6: if start() throws on unmute, a restart is scheduled", () => {
     const c = setup()
     c.bv.start()
-    c.bv.receivePrefill({ phone: "x" })
-    expect(c.prefills).toEqual([{ phone: "x" }])
-    c.bv.hangUp()
-    c.bv.receivePrefill({ phone: "y" })
-    expect(c.prefills).toHaveLength(1)
+    c.bv.toggleMute()
+    c.rec.throwOnStart = true
+    c.bv.toggleMute()
+    expect(c.bv.getSnapshot().muted).toBe(false)
+    expect(c.rec.starts).toBe(2)
+    c.timers.advance(300)
+    expect(c.rec.starts).toBe(3)
+    expect(c.bv.getSnapshot().state).toBe("live")
+  })
+
+  it("fix 7: barge-in keeps the full answer in the captions; only the model history is shortened", async () => {
+    const full = "Here is a very long answer about everything."
+    const c = setup({ answer: async () => ({ text: full, cards: [] }) })
+    c.bv.start()
+    await userSays(c, "tell me things")
+    c.synth.spoken.at(-1)!.onboundary?.({ charIndex: 9 })
+    c.rec.say(["no wait", false])
+    expect(c.bv.getSnapshot().captions.map((t) => t.content)).toContain(full)
+    c.rec.say(["no wait stop", true])
+    c.timers.advance(SILENCE_MS)
+    await flush()
+    expect(c.asks[1].at(-2)).toEqual({ role: "assistant", content: "Here is a…" })
+    expect(c.bv.getSnapshot().captions.map((t) => t.content)).toContain(full)
+  })
+
+  describe("fix 8: long answers are spoken sentence by sentence", () => {
+    const s1 = "The first sentence is quite long and talks about data bundles for every network in Ghana today."
+    const s2 = "The second sentence explains the prices of the bundles and how long each one of them will last."
+    const s3 = "The third sentence tells you how to pay."
+    it("splitForSpeech keeps short text whole and splits long text at sentence ends", () => {
+      expect(splitForSpeech(GREETING)).toEqual([GREETING])
+      expect(splitForSpeech(`${s1} ${s2} ${s3}`)).toEqual([s1, `${s2} ${s3}`])
+    })
+
+    it("queues chunks: the next is spoken when the previous ends; cancel clears the queue", async () => {
+      const c = setup({ answer: async () => ({ text: `${s1} ${s2} ${s3}`, cards: [] }) })
+      c.bv.start()
+      await userSays(c, "tell me about bundles")
+      const first = c.synth.spoken.at(-1)!
+      expect(first.text).toBe(s1)
+      first.onend?.()
+      expect(c.synth.spoken.at(-1)!.text).toBe(`${s2} ${s3}`)
+      // barge in on the second chunk: the history keeps chunk 1 plus what was said of chunk 2
+      c.synth.spoken.at(-1)!.onboundary?.({ charIndex: 10 })
+      c.rec.say(["hold on please", false])
+      const count = c.synth.spoken.length
+      c.synth.spoken.at(-1)!.onend?.() // the cancelled utterance's late end must not speak more
+      expect(c.synth.spoken.length).toBe(count)
+      c.rec.say(["hold on please", true])
+      c.timers.advance(SILENCE_MS)
+      await flush()
+      expect(c.asks[1].at(-2)).toEqual({ role: "assistant", content: `${s1} The second…` })
+    })
+  })
+
+  it("fix 9: a network error ends with the 'isn't working' message", () => {
+    const c = setup()
+    c.bv.start()
+    c.rec.onerror?.({ error: "network" })
+    expect(c.bv.getSnapshot().endMessage).toBe(BROKEN_MESSAGE)
+  })
+
+  describe("D4: limits", () => {
+    it("2 minutes with no user turn: says the closing line, then ends with it", () => {
+      const c = setup()
+      c.bv.start()
+      c.synth.spoken[0].onend?.() // greeting finished
+      c.timers.advance(IDLE_MS - 1)
+      expect(c.synth.spoken.at(-1)?.text).toBe(GREETING)
+      c.timers.advance(1)
+      expect(END_LINE).toBe("I'll end the call now. You can keep chatting here.")
+      expect(c.synth.spoken.at(-1)?.text).toBe(END_LINE)
+      expect(c.rec.aborts).toBeGreaterThan(0)
+      expect(c.bv.getSnapshot().state).toBe("live")
+      c.synth.spoken.at(-1)!.onend?.()
+      expect(c.bv.getSnapshot().state).toBe("ended")
+      expect(c.bv.getSnapshot().endMessage).toBe(END_LINE)
+      expect(c.timers.pending()).toBe(0)
+    })
+
+    it("the closing line still ends the call if the speech end never comes", () => {
+      const c = setup()
+      c.bv.start()
+      c.synth.spoken[0].onend?.()
+      c.timers.advance(IDLE_MS)
+      c.timers.advance(10_000)
+      expect(c.bv.getSnapshot().state).toBe("ended")
+      expect(c.bv.getSnapshot().endMessage).toBe(END_LINE)
+    })
+
+    it("a user turn resets the idle clock", async () => {
+      const c = setup()
+      c.bv.start()
+      c.synth.spoken[0].onend?.()
+      c.timers.advance(IDLE_MS - 1000)
+      await userSays(c, "what is my balance")
+      c.synth.spoken.at(-1)!.onend?.()
+      c.timers.advance(IDLE_MS - 2000)
+      expect(c.synth.spoken.at(-1)?.text).not.toBe(END_LINE)
+      expect(c.bv.getSnapshot().state).toBe("live")
+    })
+
+    it("15 minutes in total ends the call even when the user keeps talking", async () => {
+      const c = setup()
+      c.bv.start()
+      for (let i = 0; i < 14; i++) {
+        c.timers.advance(60_000)
+        await userSays(c, `question number ${i}`)
+        c.synth.spoken.at(-1)!.onend?.()
+      }
+      expect(c.synth.spoken.at(-1)?.text).not.toBe(END_LINE)
+      c.timers.advance(MAX_CALL_MS - 14 * (60_000 + SILENCE_MS))
+      expect(c.synth.spoken.at(-1)?.text).toBe(END_LINE)
+      c.synth.spoken.at(-1)!.onend?.()
+      expect(c.bv.getSnapshot().endMessage).toBe(END_LINE)
+    })
+
+    it("hanging up during the closing line ends at once", () => {
+      const c = setup()
+      c.bv.start()
+      c.synth.spoken[0].onend?.()
+      c.timers.advance(IDLE_MS)
+      c.bv.hangUp()
+      expect(c.bv.getSnapshot().state).toBe("ended")
+      expect(c.timers.pending()).toBe(0)
+    })
   })
 
   it("a card outcome is spoken and added to the history", async () => {
