@@ -11,6 +11,10 @@ import {
   type CallState,
 } from "@/lib/ai-voice/call-controller"
 import { getCallTurnstileToken } from "./turnstile-token"
+import { createChatRelay } from "@/lib/ai-voice/chat-relay"
+import { createBrowserVoice, isBrowserVoiceSupported, type RecognitionLike, type SynthLike } from "@/lib/ai-voice/browser-voice"
+import { chooseVoiceEngine, toCallSnapshot } from "@/lib/ai-voice/voice-engine"
+import { useAssistantProfile } from "../chat/useAssistantName"
 
 export type { CallState, CallMode }
 
@@ -53,7 +57,44 @@ export function useVoiceCall(opts: UseVoiceCallOptions) {
     }),
   )
 
-  const snap = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
+  // Free browser voice (📞 when the admin chose "browser" and this browser can do speech). No Nuance, no credits.
+  const [browserVoice] = useState(() => {
+    let bv: ReturnType<typeof createBrowserVoice> | null = null
+    // A fresh relay per question so it always uses the widget's current context, shop and auth.
+    const relay = {
+      ask: (history: Turn[]) =>
+        createChatRelay({
+          context: optsRef.current.context,
+          shopSlug: optsRef.current.shopSlug,
+          authHeader: async () => optsRef.current.authHeader?.(),
+          conversationKey: () => optsRef.current.conversationKey?.() ?? null,
+          onCards: (c) => bv?.receiveCards(c),
+          onCheckoutPrefill: (d) => bv?.receivePrefill(d),
+          onActionButtons: (b) => bv?.receiveButtons(b),
+        }).ask(history),
+    }
+    bv = createBrowserVoice({
+      recognition: () => {
+        if (typeof window === "undefined") return null
+        const w = window as unknown as { SpeechRecognition?: new () => RecognitionLike; webkitSpeechRecognition?: new () => RecognitionLike }
+        const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition
+        return Ctor ? new Ctor() : null
+      },
+      synth: typeof window !== "undefined" && "speechSynthesis" in window ? (window.speechSynthesis as unknown as SynthLike) : null,
+      relay,
+      assistantName: () => optsRef.current.assistantName,
+      onCallEnded: (t, c) => optsRef.current.onCallEnded?.(t, c),
+      onCheckoutPrefill: (d) => optsRef.current.onCheckoutPrefill?.(d),
+      onActionButtons: (b) => optsRef.current.onActionButtons?.(b as unknown[]),
+    })
+    return bv
+  })
+  const { voiceEngine } = useAssistantProfile()
+  const [active, setActive] = useState<"browser" | "nuance">("nuance")
+
+  const nuanceSnap = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot)
+  const browserSnap = useSyncExternalStore(browserVoice.subscribe, browserVoice.getSnapshot, browserVoice.getSnapshot)
+  const snap = active === "browser" ? toCallSnapshot(browserSnap) : nuanceSnap
   const blocked = useSyncExternalStore(subscribeBlocked, callsBlocked, () => false)
 
   const videoRef = useRef<HTMLVideoElement | null>(null)
@@ -64,26 +105,42 @@ export function useVoiceCall(opts: UseVoiceCallOptions) {
     if (snap.state === "live" || snap.state === "starting") controller.setElements(videoRef.current, audioRef.current)
   }, [snap.state, controller])
 
-  // Leaving the page ends the call.
-  useEffect(() => () => controller.dispose(), [controller])
+  // Leaving the page ends the call (either engine).
+  useEffect(() => () => { controller.dispose(); browserVoice.dispose() }, [controller, browserVoice])
   // Closing the tab or navigating away never runs an unmount: hang up on pagehide so the call row closes.
   useEffect(() => {
-    const onHide = () => controller.pageHide()
+    const onHide = () => { controller.pageHide(); browserVoice.pageHide() }
     window.addEventListener("pagehide", onHide)
     return () => window.removeEventListener("pagehide", onHide)
-  }, [controller])
+  }, [controller, browserVoice])
 
-  const start = useCallback((m: CallMode) => controller.start(m), [controller])
-  const hangUp = useCallback(() => controller.hangUp(), [controller])
+  const activeRef = useRef(active)
+  activeRef.current = active
+  const start = useCallback((m: CallMode) => {
+    const engine = chooseVoiceEngine(m, voiceEngine, typeof window !== "undefined" && isBrowserVoiceSupported(window as never))
+    activeRef.current = engine
+    setActive(engine)
+    if (engine === "browser") browserVoice.start()
+    else return controller.start(m)
+  }, [controller, browserVoice, voiceEngine])
+  const hangUp = useCallback(() => (activeRef.current === "browser" ? browserVoice.hangUp() : controller.hangUp()), [controller, browserVoice])
   /** Reads the live controller (not a render snapshot), so close handlers never see a stale answer. */
   const isActive = useCallback(() => {
+    if (activeRef.current === "browser") {
+      const b = browserVoice.getSnapshot().state
+      return b === "starting" || b === "live"
+    }
     const s = controller.getSnapshot().state
     return s === "starting" || s === "live" || s === "queued"
-  }, [controller])
-  const toggleMute = useCallback(() => void controller.toggleMute(), [controller])
+  }, [controller, browserVoice])
+  const toggleMute = useCallback(
+    () => void (activeRef.current === "browser" ? browserVoice.toggleMute() : controller.toggleMute()),
+    [controller, browserVoice],
+  )
   const cardOutcome = useCallback(
-    (id: string, o: "confirmed" | "cancelled" | "failed") => controller.cardOutcome(id, o),
-    [controller],
+    (id: string, o: "confirmed" | "cancelled" | "failed") =>
+      activeRef.current === "browser" ? browserVoice.onCardOutcome({ summary: "", outcome: o }) : controller.cardOutcome(id, o),
+    [controller, browserVoice],
   )
 
   return { ...snap, blocked, videoRef, audioRef, start, hangUp, isActive, toggleMute, cardOutcome }
