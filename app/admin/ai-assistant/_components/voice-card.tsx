@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { supabase } from "@/lib/supabase"
 import type { VoiceAudience, VoiceSettings, VoicePersonaId } from "@/lib/ai-voice/settings"
+import { BROWSER_ENGINE_NOTE, BROWSER_PRIVACY_NOTE } from "@/lib/ai-voice/voice-engine"
 
 /** Numeric fields are edited as text so half-typed values are allowed; parsed on save. */
 export interface VoiceDraft {
@@ -177,8 +178,9 @@ export function VoiceCard({ draft, onChange }: { draft: VoiceDraft; onChange: (d
             <option value="nuance">Nuance persona (uses credits)</option>
           </select>
           <p className="text-xs text-muted-foreground">
-            The phone&apos;s own voice uses the device&apos;s speech recognition and speaker: no credits, no call limits. Video calls always use Nuance.
+            Phone&apos;s own voice: {BROWSER_ENGINE_NOTE} iPhone, iPad and Safari use Nuance instead. Video calls always use Nuance.
           </p>
+          <p className="text-xs text-muted-foreground">{BROWSER_PRIVACY_NOTE}</p>
         </div>
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

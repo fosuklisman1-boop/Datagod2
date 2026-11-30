@@ -13,7 +13,7 @@ import {
 import { getCallTurnstileToken } from "./turnstile-token"
 import { createChatRelay } from "@/lib/ai-voice/chat-relay"
 import { createBrowserVoice, isBrowserVoiceSupported, type RecognitionLike, type SynthLike } from "@/lib/ai-voice/browser-voice"
-import { chooseVoiceEngine, toCallSnapshot } from "@/lib/ai-voice/voice-engine"
+import { chooseVoiceEngine, isIOSOrSafari, toCallSnapshot } from "@/lib/ai-voice/voice-engine"
 import { useAssistantProfile } from "../chat/useAssistantName"
 
 export type { CallState, CallMode }
@@ -117,7 +117,13 @@ export function useVoiceCall(opts: UseVoiceCallOptions) {
   const activeRef = useRef(active)
   activeRef.current = active
   const start = useCallback((m: CallMode) => {
-    const engine = chooseVoiceEngine(m, voiceEngine, typeof window !== "undefined" && isBrowserVoiceSupported(window as never))
+    const hasWindow = typeof window !== "undefined"
+    const engine = chooseVoiceEngine(
+      m,
+      voiceEngine,
+      hasWindow && isBrowserVoiceSupported(window as never),
+      hasWindow && isIOSOrSafari(navigator.userAgent ?? "", navigator.maxTouchPoints ?? 0),
+    )
     activeRef.current = engine
     setActive(engine)
     if (engine === "browser") browserVoice.start()
