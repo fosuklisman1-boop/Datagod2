@@ -36,6 +36,13 @@ const MAX_EMPTY_RESTARTS = 5
 const CLOSE_FALLBACK_MS = 8000
 /** Share of heard words found in what Clings is saying for a result to count as her own voice. */
 const ECHO_RATIO = 0.6
+/** Fewer heard words than this are echo only when they match the window word for word, in order. */
+const ECHO_MIN_WORDS = 3
+/** Echo window: this much of the finished chunks, plus the current chunk up to the spoken position + ECHO_AHEAD_CHARS. */
+const ECHO_RECENT_CHARS = 120
+const ECHO_AHEAD_CHARS = 30
+/** The recogniser finalises her last phrase up to ~1.5 s after she stops: keep filtering echo this long. */
+export const ECHO_GRACE_MS = 2000
 
 /** Per-question side effects from the chat hand-off. Calls from a stale question are ignored. */
 export interface RelaySink {
@@ -175,13 +182,24 @@ const words = (s: string) =>
     .split(" ")
     .filter(Boolean)
 
-/** The recogniser heard Clings herself: at least ECHO_RATIO of the heard words are in what she is saying. */
-export function isEcho(heard: string, speaking: string): boolean {
+/**
+ * The recogniser heard Clings herself. `window` is only what she is saying right now (see ECHO_RECENT_CHARS), so a
+ * short genuine reply like "yes" is not dropped just because the word appears somewhere in a long answer.
+ * 3+ heard words: echo when at least ECHO_RATIO of them are in the window. Fewer: echo only as an in-order run in it.
+ */
+export function isEcho(heard: string, window: string): boolean {
   const h = words(heard)
   if (h.length === 0) return false
-  const said = new Set(words(speaking))
-  if (said.size === 0) return false
-  const inSpeech = h.filter((w) => said.has(w)).length
+  const w = words(window)
+  if (w.length === 0) return false
+  if (h.length < ECHO_MIN_WORDS) {
+    for (let i = 0; i + h.length <= w.length; i++) {
+      if (h.every((x, j) => w[i + j] === x)) return true
+    }
+    return false
+  }
+  const said = new Set(w)
+  const inSpeech = h.filter((x) => said.has(x)).length
   return inSpeech / h.length >= ECHO_RATIO
 }
 
@@ -250,11 +268,14 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
   // speech queue
   let utt: UtteranceLike | null = null
   let speechQueue: string[] = []
-  /** The whole text currently being spoken (all chunks), for echo detection. */
-  let speechText = ""
   /** Chunks of the current speech already finished. */
   let spokenDone = ""
   let spokenChars = 0
+  /** The engine reports word boundaries for the current chunk (some don't: then the whole chunk is the window). */
+  let boundarySeen = false
+  /** What she last said, still filtered as echo until `echoUntil` (her speech ended naturally). */
+  let graceText = ""
+  let echoUntil = 0
   let afterSpeech: (() => void) | null = null
 
   function publish() {
@@ -293,18 +314,35 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
     idleTimer = setT(() => {
       idleTimer = null
       if (my !== gen || finished || closing) return
-      // Clings is still working on (or saying) an answer: that is not the caller being idle.
-      if (thinking || utt) return armIdle(my)
+      // Clings is still working on (or really saying) an answer: that is not the caller being idle. Only trust `utt`
+      // while the engine reports speaking, so a lost onend can't hold the call open until MAX_CALL_MS.
+      // The idle limit also runs while muted, on purpose: a call left muted for IDLE_MS ends.
+      if (thinking || (utt && synth?.speaking)) return armIdle(my)
       wrapUp()
     }, IDLE_MS)
+  }
+
+  /** The part of her speech the recogniser could be hearing right now. `full`: the whole current chunk. */
+  function speechWindow(full: boolean): string {
+    const prev = spokenDone.slice(-ECHO_RECENT_CHARS)
+    const cur = utt ? (full || !boundarySeen ? utt.text : utt.text.slice(0, spokenChars + ECHO_AHEAD_CHARS)) : ""
+    return `${prev} ${cur}`.trim()
+  }
+
+  /** Text to test results against for echo: her current speech, or her last words during the grace period. */
+  function echoWindow(): string {
+    if (utt) return speechWindow(false)
+    return now() < echoUntil ? graceText : ""
   }
 
   function cancelSpeech() {
     utt = null
     speechQueue = []
-    speechText = ""
     spokenDone = ""
     spokenChars = 0
+    boundarySeen = false
+    graceText = ""
+    echoUntil = 0
     try {
       synth?.cancel()
     } catch {
@@ -316,7 +354,6 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
     const next = speechQueue.shift()
     if (next === undefined || !synth) {
       utt = null
-      speechText = ""
       const after = afterSpeech
       afterSpeech = null
       after?.()
@@ -333,9 +370,15 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
       // no voice list yet: the engine's default voice is used
     }
     spokenChars = 0
+    boundarySeen = false
     utt = u
     const done = () => {
       if (utt !== u) return // cancelled or replaced: never continue an old queue
+      if (speechQueue.length === 0) {
+        // Her last chunk ended: the recogniser may still finalise it in a moment. Keep filtering it as echo.
+        graceText = speechWindow(true)
+        echoUntil = now() + ECHO_GRACE_MS
+      }
       spokenDone = spokenDone ? `${spokenDone} ${u.text}` : u.text
       speakNext()
       publish()
@@ -343,14 +386,16 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
     u.onend = done
     u.onerror = done
     u.onboundary = (e) => {
-      if (utt === u && typeof e.charIndex === "number") spokenChars = e.charIndex
+      if (utt === u && typeof e.charIndex === "number") {
+        spokenChars = e.charIndex
+        boundarySeen = true
+      }
     }
     try {
       synth.speak(u)
     } catch {
       utt = null
       speechQueue = []
-      speechText = ""
       const after = afterSpeech
       afterSpeech = null
       after?.()
@@ -362,7 +407,6 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
     if (!synth || !text.trim()) return
     cancelSpeech()
     speechQueue = splitForSpeech(text)
-    speechText = text
     speakNext()
   }
 
@@ -553,14 +597,15 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
     r.onresult = (e) => {
       if (my !== gen || finished || closing || muted) return
       emptyRestarts = 0
-      const speakingNow = !!utt || !!synth?.speaking
+      // What she is saying now, or her last words for ECHO_GRACE_MS after she stopped.
+      const echoText = echoWindow()
       let interimPart = ""
       let heardCaller = false
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const res = e.results[i]
         const t = res?.[0]?.transcript ?? ""
         // Her own voice coming back through the mic: not the caller.
-        if (speakingNow && isEcho(t, speechText)) continue
+        if (echoText && isEcho(t, echoText)) continue
         if (t.trim()) heardCaller = true
         if (res?.isFinal) finalBuf = `${finalBuf} ${t}`.trim()
         else interimPart += t
@@ -570,7 +615,7 @@ export function createBrowserVoice(deps: BrowserVoiceDeps) {
       if (heardCaller) armIdle(my)
       const text = `${finalBuf} ${interim}`.trim()
       if (!text) return publish()
-      if (speakingNow && utt && wordCount(interim) >= 2) bargeIn()
+      if (utt && wordCount(interim) >= 2) bargeIn()
       // Last result final and nothing still being said: a quiet moment ends the turn.
       if (!interim && finalBuf) silenceTimer = setT(() => endUserTurn(my), SILENCE_MS)
       publish()

@@ -13,6 +13,7 @@ import {
   SILENCE_MS,
   RELAY_TIMEOUT_MS,
   IDLE_MS,
+  ECHO_GRACE_MS,
   MAX_CALL_MS,
   START_TIMEOUT_MS,
   type RecognitionLike,
@@ -526,6 +527,86 @@ describe("createBrowserVoice", () => {
       const before = c.synth.cancels
       c.rec.say(["buy data please", false])
       expect(c.synth.cancels).toBe(before + 1)
+    })
+
+    it("short replies (under 3 words) are echo only when they match the window in order", () => {
+      expect(isEcho("yes", "no yes maybe")).toBe(true)
+      expect(isEcho("two gb", "you have two GB left")).toBe(true)
+      expect(isEcho("gb two", "you have two GB left")).toBe(false)
+      expect(isEcho("yes", "the bundle is ready")).toBe(false)
+    })
+  })
+
+  describe("echo round 2", () => {
+    it("a FINAL echo arriving 1 s after her last chunk ended is ignored and is not caller activity", async () => {
+      const c = setup()
+      c.bv.start()
+      c.synth.spoken[0].onend?.()
+      await userSays(c, "what is my balance") // user turn at t = SILENCE_MS: idle due at SILENCE_MS + IDLE_MS
+      c.synth.spoken.at(-1)!.onend?.() // "Sure thing." finished
+      c.timers.advance(1000)
+      c.rec.say(["sure thing", true])
+      c.timers.advance(SILENCE_MS)
+      await flush()
+      expect(c.relay.ask).toHaveBeenCalledTimes(1)
+      expect(c.bv.getSnapshot().captions.at(-1)).toEqual({ role: "assistant", content: "Sure thing." })
+      // not counted as activity: idle fires on the original schedule
+      c.timers.advance(IDLE_MS - 1000 - SILENCE_MS - 1)
+      expect(c.synth.spoken.at(-1)?.text).not.toBe(END_LINE)
+      c.timers.advance(1)
+      expect(c.synth.spoken.at(-1)?.text).toBe(END_LINE)
+    })
+
+    it("a different phrase in the grace period is accepted", async () => {
+      const c = setup()
+      c.bv.start()
+      c.synth.spoken[0].onend?.()
+      await userSays(c, "what is my balance")
+      c.synth.spoken.at(-1)!.onend?.()
+      c.timers.advance(1000)
+      await userSays(c, "buy data please")
+      expect(c.relay.ask).toHaveBeenCalledTimes(2)
+      expect(c.asks[1].at(-1)).toEqual({ role: "user", content: "buy data please" })
+    })
+
+    it("the same phrase after the 2 s grace period is accepted", async () => {
+      const c = setup()
+      c.bv.start()
+      c.synth.spoken[0].onend?.()
+      await userSays(c, "what is my balance")
+      c.synth.spoken.at(-1)!.onend?.()
+      c.timers.advance(ECHO_GRACE_MS + 1)
+      await userSays(c, "sure thing")
+      expect(c.relay.ask).toHaveBeenCalledTimes(2)
+    })
+
+    const s1 =
+      "Yes, your order went through and the bundle should arrive on the number you gave within a few minutes, though busy times can take a little longer."
+    const s2 = "You can check the status on your orders page at any time."
+    it("'yes' while she speaks is a user turn even though 'yes' is earlier in her answer; her current phrase is echo", async () => {
+      expect(splitForSpeech(`${s1} ${s2}`)).toEqual([s1, s2])
+      const c = setup({ answer: async () => ({ text: `${s1} ${s2}`, cards: [] }) })
+      c.bv.start()
+      await userSays(c, "did my order go through")
+      c.synth.spoken.at(-1)!.onend?.() // chunk 1 done, chunk 2 speaking
+      expect(c.synth.spoken.at(-1)?.text).toBe(s2)
+      c.rec.say(["you can check the status", true])
+      c.timers.advance(SILENCE_MS)
+      await flush()
+      expect(c.relay.ask).toHaveBeenCalledTimes(1)
+      c.rec.say(["yes", true])
+      c.timers.advance(SILENCE_MS)
+      await flush()
+      expect(c.relay.ask).toHaveBeenCalledTimes(2)
+      expect(c.asks[1].at(-1)).toEqual({ role: "user", content: "yes" })
+    })
+
+    it("idle: a missing speech end (synth no longer speaking) does not keep the call open", () => {
+      const c = setup()
+      c.bv.start() // greeting utterance never reports onend
+      c.synth.speaking = false
+      c.timers.advance(IDLE_MS)
+      expect(c.synth.spoken.at(-1)?.text).toBe(END_LINE)
     })
   })
 
