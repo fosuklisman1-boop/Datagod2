@@ -107,6 +107,38 @@ describe("createChatRelay", () => {
     expect(seen).toEqual([{ id: "d1", summary: "Buy 5GB MTN. Amount GHS 20.00", display, expires_at: "2026-01-01T00:00:00Z", warnings: ["w"] }])
   })
 
+  it("passes the abort signal to fetch", async () => {
+    const fetchImpl = vi.fn(async () => sse([{ type: "text", content: "ok" }, { type: "done" }]))
+    const relay = createChatRelay({ context: "home", fetchImpl: fetchImpl as unknown as typeof fetch })
+    const ac = new AbortController()
+    await relay.ask([{ role: "user", content: "x" }], ac.signal)
+    const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit]
+    expect(init.signal).toBe(ac.signal)
+  })
+
+  it("aborted while the stream was read: no card / prefill / button callbacks fire and it rejects", async () => {
+    const ac = new AbortController()
+    const fetchImpl = vi.fn(async () => {
+      ac.abort() // the call moved on while the answer was in flight
+      return sse([
+        { type: "draft_card", draft_id: "d1", display: {}, expires_at: "", warnings: [] },
+        { type: "checkout_prefill", data: { id: "p" } },
+        { type: "action_buttons", buttons: [{ label: "x" }] },
+        { type: "done" },
+      ])
+    })
+    const seen: unknown[] = []
+    const relay = createChatRelay({
+      context: "storefront",
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      onCards: (c) => seen.push(c),
+      onCheckoutPrefill: (d) => seen.push(d),
+      onActionButtons: (b) => seen.push(b),
+    })
+    await expect(relay.ask([{ role: "user", content: "x" }], ac.signal)).rejects.toThrow()
+    expect(seen).toEqual([])
+  })
+
   it("rejects on a non-200 response", async () => {
     const fetchImpl = vi.fn(async () => new Response("nope", { status: 500 }))
     const relay = createChatRelay({ context: "home", fetchImpl: fetchImpl as unknown as typeof fetch })

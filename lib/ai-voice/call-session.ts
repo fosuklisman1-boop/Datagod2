@@ -8,7 +8,8 @@ const clampForAppend = (text: string) => clampMasked(toVoiceText(text))
 import type { CallTranscript, Turn } from "./transcript"
 
 export interface ChatRelay {
-  ask(history: Turn[]): Promise<{ text: string; cards: Array<{ id: string; summary: string }>; prefilled?: boolean }>
+  /** `signal` aborts the request; an aborted ask fires none of its side-effect callbacks. */
+  ask(history: Turn[], signal?: AbortSignal): Promise<{ text: string; cards: Array<{ id: string; summary: string }>; prefilled?: boolean }>
 }
 export interface LiveLink {
   send(ev: Record<string, unknown>): Promise<void>

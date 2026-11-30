@@ -42,7 +42,7 @@ export function createChatRelay(opts: {
 }): ChatRelay {
   const doFetch = opts.fetchImpl ?? ((...a: Parameters<typeof fetch>) => fetch(...a))
   return {
-    async ask(history: Turn[]) {
+    async ask(history: Turn[], signal?: AbortSignal) {
       const headers: Record<string, string> = { "Content-Type": "application/json" }
       const auth = opts.authHeader ? await opts.authHeader() : undefined
       if (auth) headers.Authorization = auth
@@ -50,6 +50,7 @@ export function createChatRelay(opts: {
       const res = await doFetch("/api/ai/chat", {
         method: "POST",
         headers,
+        ...(signal ? { signal } : {}),
         body: JSON.stringify({
           messages: history.slice(-MAX_TURNS).map((t) => ({ role: t.role, content: t.content })),
           context: opts.context,
@@ -102,6 +103,8 @@ export function createChatRelay(opts: {
       }
       if (buffer) handle(buffer)
       if (failed) throw new Error("chat relay stream error")
+      // The caller moved on (timeout, hang-up, a newer question): its cards and forms must not land.
+      if (signal?.aborted) throw new Error("chat relay aborted")
       if (cards.length > 0) opts.onCards?.(cards)
       if (prefill) opts.onCheckoutPrefill?.(prefill)
       if (buttons) opts.onActionButtons?.(buttons)
