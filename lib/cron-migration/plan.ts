@@ -7,6 +7,8 @@ export type ExistingJob = {
   url: string
   enabled: boolean
   schedule?: JobSchedule
+  /** cron-job.org JobStatus of the last run: 0 unknown/never, 1 OK, 2-9 failure kinds. */
+  lastStatus?: number
 }
 
 export type Action = {

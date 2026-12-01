@@ -42,6 +42,13 @@ describe("cronjob-api client", () => {
     expect(c.calls).toBe(1)
   })
 
+  it("listJobs passes lastStatus through (the watchdog needs it)", async () => {
+    const f = fakeFetch([{ status: 200, body: { jobs: [{ jobId: 2, title: "t", url: "u", enabled: false, lastStatus: 9 }] } }])
+    const c = createClient(KEY, { fetchImpl: f.impl, sleep: async () => {} })
+    const [job] = await c.listJobs()
+    expect(job.lastStatus).toBe(9)
+  })
+
   it("createJob PUTs {job} and returns jobId", async () => {
     const f = fakeFetch([{ status: 200, body: { jobId: 42 } }])
     const c = createClient(KEY, { fetchImpl: f.impl, sleep: async () => {} })

@@ -57,6 +57,7 @@ export function createClient(apiKey: string, opts: ClientOptions = {}) {
         url: j.url,
         enabled: !!j.enabled,
         schedule: j.schedule,
+        lastStatus: typeof j.lastStatus === "number" ? j.lastStatus : undefined,
       }))
     },
     async createJob(payload: object): Promise<number> {
