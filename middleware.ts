@@ -12,6 +12,7 @@ import { REQUEST_PATH_HEADER, SHOP_ROBOTS_TAG, SITE_KIND_HEADER, classifySiteKin
 import { legacyHostRedirect } from "@/lib/seo/host-redirect"
 import { subagentsHostRedirect, SUBAGENTS_SUBDOMAIN } from "@/lib/sub-agents/join-host"
 import { PERMISSIONS_POLICY, VOICE_CONNECT_SRC } from "@/lib/security-headers"
+import { MIDDLEWARE_CALL_TIMEOUT_MS, TIMED_OUT, withinTimeout } from "@/lib/middleware-timeout"
 
 // Per-IP cookie-issuance rate limit. Real customers refresh a handful of cookies
 // per browsing session (visit, navigate to checkout, etc.). Attackers harvesting
@@ -152,10 +153,18 @@ export async function middleware(request: NextRequest) {
     hostname === "localhost" ||
     hostname.endsWith(".localhost") ||
     hostname.endsWith(".vercel.app")
-  const customDomainConfig =
+  //
+  // Time-boxed: a slow Redis/Supabase lookup must not hang the request into a
+  // 504 MIDDLEWARE_INVOCATION_TIMEOUT. On timeout, fail open to main-site
+  // rendering, same as an unmapped host.
+  const customDomainLookup =
     !shopSubdomain && hostname && !isMainAppHost
-      ? await resolveCustomDomain(hostname)
+      ? await withinTimeout(resolveCustomDomain(hostname))
       : null
+  if (customDomainLookup === TIMED_OUT) {
+    console.warn(`[MIDDLEWARE] Custom domain lookup timed out after ${MIDDLEWARE_CALL_TIMEOUT_MS}ms for host=${hostname} — rendering as main site`)
+  }
+  const customDomainConfig = customDomainLookup === TIMED_OUT ? null : customDomainLookup
 
   // Shop mode: every OTHER path, including "/", rewrites into the linked
   // shop's storefront — same guard conditions as the shop-subdomain rewrite
@@ -303,6 +312,11 @@ export async function middleware(request: NextRequest) {
   // the refreshed cookie — so always use the `response` variable, not this initial value.
   let response = makeResponse()
 
+  // Set to false if the session check below times out. The refresh it started
+  // keeps running, and if it finishes later its setAll would replace `response`
+  // after the security headers were already set on it — so late writes are ignored.
+  let acceptSessionCookieWrites = true
+
   // SSR Supabase client — reads from and writes to request/response cookies.
   const supabase = createServerClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -313,6 +327,7 @@ export async function middleware(request: NextRequest) {
           return request.cookies.getAll()
         },
         setAll(cookiesToSet) {
+          if (!acceptSessionCookieWrites) return
           // Propagate refreshed session cookies to both the forwarded request
           // and the outgoing response so downstream components see the new token.
           cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value))
@@ -325,15 +340,24 @@ export async function middleware(request: NextRequest) {
     },
   )
 
-  // getSession() is a local JWT decode — no network round-trip.
-  // Individual API routes perform the authoritative getUser() check before serving data.
-  const { data: { session } } = await supabase.auth.getSession()
-  const isAuthenticated = !!session
+  // getSession() is a local JWT decode while the access token is valid, but once it
+  // has expired it makes a network call to Supabase Auth to refresh it — so it is
+  // time-boxed like every other network call here. If it times out the auth state
+  // is unknown: the route guards below are skipped for this request rather than
+  // bouncing a signed-in user to login. Individual API routes still perform the
+  // authoritative getUser() check before serving data.
+  const sessionResult = await withinTimeout(supabase.auth.getSession())
+  const sessionUnknown = sessionResult === TIMED_OUT
+  if (sessionUnknown) {
+    acceptSessionCookieWrites = false
+    console.warn(`[MIDDLEWARE] Supabase getSession timed out after ${MIDDLEWARE_CALL_TIMEOUT_MS}ms path=${path} — skipping route guards`)
+  }
+  const isAuthenticated = !sessionUnknown && !!sessionResult.data.session
 
   // ── Server-side route guards ────────────────────────────────────────────────
   // Unauthenticated users trying to reach protected pages are redirected to login
   // before any HTML is sent — closing the client-side-only-protection gap.
-  if (!isAuthenticated && (path.startsWith("/admin") || path.startsWith("/dashboard"))) {
+  if (!sessionUnknown && !isAuthenticated && (path.startsWith("/admin") || path.startsWith("/dashboard"))) {
     const loginUrl = request.nextUrl.clone()
     loginUrl.pathname = "/auth/login"
     loginUrl.searchParams.set("redirect", path)
@@ -407,8 +431,11 @@ export async function middleware(request: NextRequest) {
         request.headers.get("x-forwarded-for")?.split(",").pop()?.trim() ||
         "unknown"
       try {
-        const { success } = await cookieIssuanceLimiter.limit(ip)
-        if (!success) {
+        // Time-boxed; on timeout fail open like a Redis error does.
+        const limitResult = await withinTimeout(cookieIssuanceLimiter.limit(ip))
+        if (limitResult === TIMED_OUT) {
+          console.warn(`[MIDDLEWARE] Cookie issuance rate-limit check timed out after ${MIDDLEWARE_CALL_TIMEOUT_MS}ms — allowing`)
+        } else if (!limitResult.success) {
           issuanceAllowed = false
           console.warn(`[MIDDLEWARE] Cookie issuance rate-limited for IP=${ip} slug=${slug}`)
         }
