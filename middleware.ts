@@ -343,21 +343,32 @@ export async function middleware(request: NextRequest) {
   // getSession() is a local JWT decode while the access token is valid, but once it
   // has expired it makes a network call to Supabase Auth to refresh it — so it is
   // time-boxed like every other network call here. If it times out the auth state
-  // is unknown: the route guards below are skipped for this request rather than
-  // bouncing a signed-in user to login. Individual API routes still perform the
+  // is unknown: protected paths get a 503 (fail closed) and other paths render
+  // normally, rather than bouncing a signed-in user to login. Individual API routes still perform the
   // authoritative getUser() check before serving data.
   const sessionResult = await withinTimeout(supabase.auth.getSession())
   const sessionUnknown = sessionResult === TIMED_OUT
   if (sessionUnknown) {
     acceptSessionCookieWrites = false
-    console.warn(`[MIDDLEWARE] Supabase getSession timed out after ${MIDDLEWARE_CALL_TIMEOUT_MS}ms path=${path} — skipping route guards`)
+    console.warn(`[MIDDLEWARE] Supabase getSession timed out after ${MIDDLEWARE_CALL_TIMEOUT_MS}ms path=${path} — protected paths get 503`)
   }
   const isAuthenticated = !sessionUnknown && !!sessionResult.data.session
 
   // ── Server-side route guards ────────────────────────────────────────────────
   // Unauthenticated users trying to reach protected pages are redirected to login
   // before any HTML is sent — closing the client-side-only-protection gap.
-  if (!sessionUnknown && !isAuthenticated && (path.startsWith("/admin") || path.startsWith("/dashboard"))) {
+  const isProtectedPath = path.startsWith("/admin") || path.startsWith("/dashboard")
+
+  // Auth state unknown (session check timed out): fail CLOSED on protected pages
+  // with a short-lived 503 rather than serving them to a possibly signed-out visitor.
+  if (sessionUnknown && isProtectedPath) {
+    return new NextResponse("Service temporarily unavailable. Please try again in a few seconds.", {
+      status: 503,
+      headers: { "Retry-After": "5", "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+    })
+  }
+
+  if (!isAuthenticated && isProtectedPath) {
     const loginUrl = request.nextUrl.clone()
     loginUrl.pathname = "/auth/login"
     loginUrl.searchParams.set("redirect", path)
