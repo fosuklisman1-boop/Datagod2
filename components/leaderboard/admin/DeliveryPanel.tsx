@@ -10,7 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { cn } from "@/lib/utils"
-import { prizeSummary, type PrizeRow, type PrizeType } from "@/lib/leaderboard/prizes"
+import { deliveryPhone, prizeSummary, type PrizeRow, type PrizeType } from "@/lib/leaderboard/prizes"
 import type { AdminResultRow, DeliveryView } from "@/lib/leaderboard/admin"
 import { leaderboardFetch } from "../api"
 
@@ -50,7 +50,9 @@ export function DeliveryPanel({ results, deliveries, prizes, onChanged }: Props)
 
   async function deliver(r: AdminResultRow): Promise<boolean> {
     setBusy(r.id)
-    const phone = phones[r.id]
+    const prize = prizeOf(r)
+    // Send exactly the number the box shows (it falls back to the saved delivery number, then the account number).
+    const phone = prize && NEEDS_PHONE.includes(prize.prize_type) ? deliveryPhone(phones[r.id], deliveries[r.id]?.recipientPhone, r.phone) : ""
     const res = await leaderboardFetch<{ message: string }>("/api/admin/leaderboard/deliver", {
       method: "POST",
       body: { result_id: r.id, ...(phone ? { phone } : {}) },
@@ -140,7 +142,7 @@ export function DeliveryPanel({ results, deliveries, prizes, onChanged }: Props)
                       <Input
                         className="sm:max-w-[200px]"
                         inputMode="tel"
-                        value={phones[r.id] ?? d?.recipientPhone ?? r.phone ?? ""}
+                        value={deliveryPhone(phones[r.id], d?.recipientPhone, r.phone)}
                         onChange={(e) => setPhones((p) => ({ ...p, [r.id]: e.target.value }))}
                         placeholder="Recipient phone"
                         aria-label={`Recipient phone for ${r.fullName}`}

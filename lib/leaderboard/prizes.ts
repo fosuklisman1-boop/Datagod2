@@ -142,6 +142,16 @@ export function prizeSummary(p: Pick<PrizeFields, "label" | "prize_type">): stri
   return `${p.label} (${PRIZE_TYPE_LABEL[p.prize_type]})`
 }
 
+/**
+ * Recipient number for a data/airtime prize on the admin Delivery tab: what the admin typed (even "", meaning
+ * cleared), else the number saved on the delivery, else the winner's account number. The box shows this value and
+ * Deliver sends it, so the two can never disagree.
+ */
+export function deliveryPhone(typed: string | undefined, savedPhone: string | null | undefined, accountPhone: string | null | undefined): string {
+  if (typed !== undefined) return typed.trim()
+  return (savedPhone || accountPhone || "").trim()
+}
+
 /** Ranks still missing an active prize, in board order: "dashboard rank 1". */
 export function missingPrizes(prizes: Pick<PrizeRow, "board" | "rank" | "status">[]): string[] {
   const missing: string[] = []

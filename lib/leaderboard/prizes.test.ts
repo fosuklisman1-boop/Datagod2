@@ -1,5 +1,25 @@
 import { describe, it, expect } from "vitest"
-import { validatePrize, validatePresetName, prizeSummary, missingPrizes, defaultPrizeLabel, isPrizeRank, bundleLabel } from "./prizes"
+import { validatePrize, validatePresetName, prizeSummary, missingPrizes, defaultPrizeLabel, isPrizeRank, bundleLabel, deliveryPhone } from "./prizes"
+
+// The admin delivery box shows this number AND the Deliver button sends it. 2026-12-01: the box showed the
+// winner's account number but only a typed number was sent, so untouched rows failed "Enter a valid Ghana phone".
+describe("deliveryPhone", () => {
+  it("uses the account number when nothing was typed and no delivery number is saved", () => {
+    expect(deliveryPhone(undefined, null, "0591234567")).toBe("0591234567")
+  })
+  it("prefers the number saved on the delivery over the account number", () => {
+    expect(deliveryPhone(undefined, "0241234567", "0591234567")).toBe("0241234567")
+  })
+  it("prefers what the admin typed over everything", () => {
+    expect(deliveryPhone("0551234567", "0241234567", "0591234567")).toBe("0551234567")
+  })
+  it("an admin who clears the box sends nothing (server then explains)", () => {
+    expect(deliveryPhone("", "0241234567", "0591234567")).toBe("")
+  })
+  it("is empty when there is no number anywhere", () => {
+    expect(deliveryPhone(undefined, null, null)).toBe("")
+  })
+})
 import { adminPeriodOptions, parseAdminPeriod } from "./periods"
 
 const PKG = "6f9619ff-8b86-4d11-b42d-00c04fc964ff"
