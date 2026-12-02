@@ -1,9 +1,15 @@
-import { NextResponse } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
 import { sendPushToUser, broadcastPush, type PushPayload } from '@/lib/push-service'
+import { verifyAdminAccess } from '@/lib/admin-auth'
 
 export const runtime = 'nodejs'
 
-export async function POST(request: Request) {
+// Admin-only. Was unauthenticated, which let anyone broadcast a push with any
+// title, body and click URL to every subscriber (security audit 2026-12-02).
+export async function POST(request: NextRequest) {
+  const { isAdmin, errorResponse } = await verifyAdminAccess(request)
+  if (!isAdmin) return errorResponse
+
   try {
     const { title, body, icon, data, userId } = await request.json()
 
