@@ -120,7 +120,6 @@ export const UNGATED_SESSION_ROUTES: Readonly<Record<string, string>> = {
   "ai/drafts/[id]/confirm": "runs the caller's own AI draft via the real endpoint with their JWT, which enforces its own capability",
   "ai/drafts/[id]/recheck": "read-only re-verification of the caller's own AI draft",
   "ai/drafts/[id]/cancel": "cancels the caller's own pending AI draft, no side effect",
-  "debug/shop": "read-only diagnostic for the member's own shop",
   "verify-phone-live": "non-blocking MTN number preview at checkout, no write",
   "user/blocked-numbers": "read-only list of the member's own blocked numbers (no capability governs it)",
   "user/blocked-numbers/export": "read-only export of the member's own blocked numbers",
