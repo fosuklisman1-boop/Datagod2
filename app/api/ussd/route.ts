@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { UzoRequest } from "@/lib/ussd/types"
 import { router } from "@/lib/ussd/router"
+import { secretsMatch } from "@/lib/ussd-hubtel/protocol"
 
 // Uzo USSD gateway endpoint
 // Configure this URL in your Uzo dashboard as the application callback URL.
@@ -10,14 +11,13 @@ export const maxDuration = 60
 
 export async function POST(request: NextRequest) {
   try {
-    // Optional: validate Uzo shared secret
-    const ussdSecret = process.env.USSD_SECRET
-    if (ussdSecret) {
-      const providedSecret = request.headers.get("x-ussd-secret") ?? request.nextUrl.searchParams.get("secret")
-      if (providedSecret !== ussdSecret) {
-        console.warn("[USSD] Rejected request with invalid secret")
-        return NextResponse.json({ message: "Unauthorized", ussdServiceOp: 17 }, { status: 401 })
-      }
+    // Uzo shared secret — REQUIRED. Fails closed when USSD_SECRET is unset: this route
+    // resolves the caller from the msisdn in the body and can spend that number's wallet,
+    // so an unauthenticated request must never reach the router (security audit 2026-12-02).
+    const providedSecret = request.headers.get("x-ussd-secret") ?? request.nextUrl.searchParams.get("secret")
+    if (!secretsMatch(providedSecret, process.env.USSD_SECRET)) {
+      console.warn(`[USSD] Rejected request (secret ${process.env.USSD_SECRET ? "mismatch" : "NOT CONFIGURED"})`)
+      return NextResponse.json({ message: "Unauthorized", ussdServiceOp: 17 }, { status: 401 })
     }
 
     const body: UzoRequest = await request.json()
