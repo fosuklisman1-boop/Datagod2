@@ -1,0 +1,160 @@
+import { describe, it, expect, vi } from "vitest"
+import { makeFakeDb } from "@/lib/order-queue/fake-db.test-helper"
+import { createBuyerRequest, decideRequest, last9, listPendingRequests } from "./requests"
+
+const now = new Date("2026-12-04T12:00:00.000Z")
+const old = new Date(now.getTime() - 60 * 60 * 1000).toISOString()
+
+function mk(extra: Record<string, any[]> = {}) {
+  return makeFakeDb({
+    user_shops: [
+      { id: "s1", subdomain: "alpha", shop_slug: "alpha-legacy", user_id: "u1" },
+      { id: "s2", subdomain: "beta", shop_slug: "beta", user_id: "u2" },
+    ],
+    shop_orders: [
+      { id: "o1", shop_id: "s1", customer_phone: "0241234567", reference_code: "R1", network: "MTN", volume_gb: 2, order_status: "completed" },
+    ],
+    mtn_fulfillment_tracking: [
+      { id: "t1", provider: "kuntanii", status: "completed", order_type: "shop", shop_order_id: "o1", order_id: "o1", created_at: "2026-12-04T08:00:00Z", updated_at: old },
+    ],
+    kuntanii_not_received_reports: [],
+    kuntanii_report_requests: [],
+    ...extra,
+  }) as any
+}
+const input = (o: Partial<{ shopSlug: string; phone: string; shopOrderId: string }> = {}) => ({
+  shopSlug: "alpha", phone: "0241234567", shopOrderId: "o1", ...o,
+})
+const pendingReq = (o: Record<string, any> = {}) => ({
+  id: "q1", shop_order_id: "o1", tracking_id: "t1", phone_last4: "4567", status: "pending", created_at: "2026-12-04T11:00:00Z", ...o,
+})
+
+describe("last9", () => {
+  it("keeps the last 9 digits", () => {
+    expect(last9("+233241234567")).toBe("241234567")
+    expect(last9("0241234567")).toBe("241234567")
+  })
+})
+
+describe("createBuyerRequest", () => {
+  it("404 when the order belongs to another shop", async () => {
+    const r = await createBuyerRequest(input({ shopSlug: "beta" }), { db: mk(), now })
+    expect(r).toMatchObject({ ok: false, status: 404 })
+  })
+  it("matches by legacy shop_slug too", async () => {
+    const r = await createBuyerRequest(input({ shopSlug: "alpha-legacy" }), { db: mk(), now })
+    expect(r.ok).toBe(true)
+  })
+  it("404 when the phone differs", async () => {
+    const r = await createBuyerRequest(input({ phone: "0241234568" }), { db: mk(), now })
+    expect(r).toMatchObject({ ok: false, status: 404 })
+  })
+  it.each(["+233241234567", "233241234567", "0241234567"])("accepts phone format %s", async (phone) => {
+    const r = await createBuyerRequest(input({ phone }), { db: mk(), now })
+    expect(r.ok).toBe(true)
+  })
+  it("400 when the buyer verdict is ineligible, no supplier wording", async () => {
+    const db = mk({ shop_orders: [{ id: "o1", shop_id: "s1", customer_phone: "0241234567", order_status: "pending" }] })
+    const r = await createBuyerRequest(input(), { db, now })
+    expect(r).toMatchObject({ ok: false, status: 400 })
+    expect((r as any).error).not.toMatch(/kuntanii|t1/i)
+    expect(db.tables.kuntanii_report_requests).toHaveLength(0)
+  })
+  it("inserts only last4, never the full phone", async () => {
+    const db = mk()
+    const r = await createBuyerRequest(input(), { db, now })
+    expect(r).toEqual({ ok: true })
+    expect(db.tables.kuntanii_report_requests).toEqual([
+      expect.objectContaining({ shop_order_id: "o1", tracking_id: "t1", phone_last4: "4567" }),
+    ])
+    expect(JSON.stringify(db.tables.kuntanii_report_requests)).not.toContain("241234567")
+  })
+  it("23505 -> 409 Already requested", async () => {
+    const db = mk()
+    db.failInsert = () => ({ code: "23505", message: "dup" })
+    const r = await createBuyerRequest(input(), { db, now })
+    expect(r).toEqual({ ok: false, status: 409, error: "Already requested" })
+  })
+})
+
+describe("listPendingRequests", () => {
+  it("lists pending only, filtered by shop", async () => {
+    const db = mk({ kuntanii_report_requests: [pendingReq(), pendingReq({ id: "q2", status: "filed" })] })
+    expect(await listPendingRequests({}, { db })).toEqual([
+      { id: "q1", shopOrderId: "o1", referenceCode: "R1", network: "MTN", volumeGb: 2, phoneLast4: "4567", createdAt: "2026-12-04T11:00:00Z" },
+    ])
+    expect(await listPendingRequests({ shopId: "s1" }, { db })).toHaveLength(1)
+    expect(await listPendingRequests({ shopId: "s2" }, { db })).toHaveLength(0)
+  })
+})
+
+describe("decideRequest", () => {
+  const base = { requestId: "q1", actorUserId: "u1" }
+  it("owner of another shop -> 404", async () => {
+    const db = mk({ kuntanii_report_requests: [pendingReq()] })
+    const r = await decideRequest({ ...base, decision: "dismiss", actor: "owner", ownerShopId: "s2" }, { db, now })
+    expect(r).toMatchObject({ ok: false, status: 404 })
+    expect(db.tables.kuntanii_report_requests[0].status).toBe("pending")
+  })
+  it("non-pending -> 409", async () => {
+    const db = mk({ kuntanii_report_requests: [pendingReq({ status: "filed" })] })
+    const r = await decideRequest({ ...base, decision: "dismiss", actor: "admin" }, { db, now })
+    expect(r).toMatchObject({ ok: false, status: 409 })
+  })
+  it("dismiss records decider", async () => {
+    const db = mk({ kuntanii_report_requests: [pendingReq()] })
+    const r = await decideRequest({ ...base, decision: "dismiss", actor: "owner", ownerShopId: "s1" }, { db, now })
+    expect(r).toEqual({ ok: true })
+    expect(db.tables.kuntanii_report_requests[0]).toMatchObject({ status: "dismissed", decided_by: "u1" })
+    expect(db.tables.kuntanii_report_requests[0].decided_at).toBeTruthy()
+  })
+  it("confirm files with buyer reason then marks filed with report id", async () => {
+    const db = mk({ kuntanii_report_requests: [pendingReq()] })
+    const file = vi.fn().mockImplementation(async () => {
+      db.tables.kuntanii_not_received_reports.push({ id: "rep1", tracking_id: "t1", dispute_status: "open", report_reference: "REF" })
+      return { ok: true, reportReference: "REF" }
+    })
+    const r = await decideRequest({ ...base, decision: "confirm", actor: "owner", ownerShopId: "s1" }, { db, file, now })
+    expect(r).toEqual({ ok: true, reportReference: "REF" })
+    expect(file.mock.calls[0][0]).toMatchObject({ trackingId: "t1", reasonCode: "BUYER_REQUEST", raisedBy: "u1" })
+    expect(db.tables.kuntanii_report_requests[0]).toMatchObject({ status: "filed", report_id: "rep1", decided_by: "u1" })
+  })
+  it("existing report for the tracking id -> filed with that id, no file call", async () => {
+    const db = mk({
+      kuntanii_report_requests: [pendingReq()],
+      kuntanii_not_received_reports: [{ id: "rep9", tracking_id: "t1", dispute_status: "resolved", report_reference: "X" }],
+    })
+    const file = vi.fn()
+    const r = await decideRequest({ ...base, decision: "confirm", actor: "admin" }, { db, file, now })
+    expect(r.ok).toBe(true)
+    expect(file).not.toHaveBeenCalled()
+    expect(db.tables.kuntanii_report_requests[0]).toMatchObject({ status: "filed", report_id: "rep9" })
+  })
+  it("otherwise ineligible -> dismissed with reason", async () => {
+    const db = mk({
+      kuntanii_report_requests: [pendingReq()],
+      mtn_fulfillment_tracking: [
+        { id: "t1", provider: "kuntanii", status: "completed", order_type: "shop", shop_order_id: "o1", order_id: "o1", created_at: "2026-12-04T08:00:00Z", updated_at: now.toISOString() },
+      ],
+    })
+    const file = vi.fn()
+    const r = await decideRequest({ ...base, decision: "confirm", actor: "admin" }, { db, file, now })
+    expect(r).toMatchObject({ ok: false, status: 400 })
+    expect(file).not.toHaveBeenCalled()
+    expect(db.tables.kuntanii_report_requests[0]).toMatchObject({ status: "dismissed", dismiss_reason: "too_soon" })
+  })
+  it("supplier failure leaves request pending", async () => {
+    const db = mk({ kuntanii_report_requests: [pendingReq()] })
+    const file = vi.fn().mockResolvedValue({ ok: false, status: 409, error: "busy" })
+    const r = await decideRequest({ ...base, decision: "confirm", actor: "admin" }, { db, file, now })
+    expect(r).toMatchObject({ ok: false, status: 409 })
+    expect(db.tables.kuntanii_report_requests[0].status).toBe("pending")
+  })
+  it("thrown error -> 502, request unchanged", async () => {
+    const db = mk({ kuntanii_report_requests: [pendingReq()] })
+    const file = vi.fn().mockRejectedValue(new Error("boom"))
+    const r = await decideRequest({ ...base, decision: "confirm", actor: "admin" }, { db, file, now })
+    expect(r).toMatchObject({ ok: false, status: 502 })
+    expect(db.tables.kuntanii_report_requests[0].status).toBe("pending")
+  })
+})
