@@ -5,6 +5,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest"
 const h = vi.hoisted(() => {
   const state = {
     creditUnitsError: true, // credit_sms_units_if_solvent errors (the failure that triggers a refund)
+    retryMode: "error" as "error" | "duplicate" | "credited", // what the 2nd credit_sms_units_if_solvent call returns
     refInTx: false,
     refInPending: false,
     lookupError: false, // the "did the units land?" lookup itself errors
@@ -22,6 +23,9 @@ const h = vi.hoisted(() => {
         return Promise.resolve({ data: [{ new_balance: 1 }], error: null })
       }
       if (fn === "credit_sms_units_if_solvent") {
+        const nth = state.calls.filter((c) => c.fn === "credit_sms_units_if_solvent").length
+        if (nth >= 2 && state.retryMode === "duplicate") return Promise.resolve({ data: [{ outcome: "duplicate", balance_after: null }], error: null })
+        if (nth >= 2 && state.retryMode === "credited") return Promise.resolve({ data: [{ outcome: "credited", balance_after: args.p_units }], error: null })
         if (state.creditUnitsError) return Promise.resolve({ data: null, error: { message: "boom" } })
         return Promise.resolve({ data: [{ outcome: "credited", balance_after: args.p_units }], error: null })
       }
@@ -71,6 +75,7 @@ const issuedRef = () => h.state.calls.find((c) => c.fn === "credit_sms_units_if_
 beforeEach(() => {
   h.state.calls.length = 0
   h.state.creditUnitsError = true
+  h.state.retryMode = "error"
   h.state.refInTx = false
   h.state.refInPending = false
   h.state.lookupError = false
@@ -118,7 +123,7 @@ describe.each([
     h.state.safeMode = "error"
     const res = await run()
     expect(res.ok).toBe(false)
-    expect(res.error).toBe("Failed to credit units (refunded)")
+    expect(res.error).toBe("Failed to credit units. Your wallet refund is being processed by our team.")
     expect(h.notify).toHaveBeenCalledTimes(1)
     const msg = String(h.notify.mock.calls[0][0])
     expect(msg).toContain("u1")
@@ -131,6 +136,38 @@ describe.each([
     const res = await run()
     expect(res.ok).toBe(false)
     expect(h.notify).toHaveBeenCalledTimes(1)
+  })
+
+  it("retries issuance once with the same ref and args before refunding", async () => {
+    await run()
+    const issues = h.state.calls.filter((c) => c.fn === "credit_sms_units_if_solvent")
+    expect(issues).toHaveLength(2)
+    expect(issues[1].args).toEqual(issues[0].args)
+  })
+
+  it("retry returns duplicate (earlier txn committed) and the ledger has it -> no refund", async () => {
+    h.state.retryMode = "duplicate"
+    h.state.refInTx = true
+    const res = await run()
+    expect(res.ok).toBe(true)
+    expect(res.outcome).toBe("credited")
+    expect(safeCalls()).toHaveLength(0)
+  })
+
+  it("retry returns duplicate but the landed-check sees nothing -> still no refund, admins alerted", async () => {
+    h.state.retryMode = "duplicate"
+    const res = await run()
+    expect(res.ok).toBe(false)
+    expect(safeCalls()).toHaveLength(0)
+    expect(h.notify).toHaveBeenCalledTimes(1)
+  })
+
+  it("retry returns credited -> success, no refund", async () => {
+    h.state.retryMode = "credited"
+    const res = await run()
+    expect(res.ok).toBe(true)
+    expect(res.outcome).toBe("credited")
+    expect(safeCalls()).toHaveLength(0)
   })
 
   it("does not refund when the units actually landed (ledger)", async () => {

@@ -157,7 +157,7 @@ async function refLanded(ref: string): Promise<"credited" | "pending" | "unknown
  *  success. If the credit errors or throws, tell the admins (user id + amount only, no PII) so a
  *  person can refund by hand. Never throws. Reference shape is what migration 0210 (rule C2,
  *  sms_refund) expects: sms-refund-<wallet ref>. */
-async function refundWalletPurchase(userId: string, amount: number, walletRef: string): Promise<void> {
+async function refundWalletPurchase(userId: string, amount: number, walletRef: string): Promise<boolean> {
   const reference = `sms-refund-${walletRef}`
   try {
     const { error } = await supabaseAdmin.rpc("credit_wallet_safely", {
@@ -167,12 +167,47 @@ async function refundWalletPurchase(userId: string, amount: number, walletRef: s
       p_description: "SMS units purchase failed: refund",
       p_source: "sms_refund",
     })
-    if (!error) return
+    if (!error) return true
     console.error("[SMS-REFUND] credit_wallet_safely failed:", error.message)
   } catch (e) {
     console.error("[SMS-REFUND] credit_wallet_safely threw:", e instanceof Error ? e.message : e)
   }
   await alertManualRefund(userId, amount, "automatic refund failed")
+  return false
+}
+
+const REFUND_FAILED_MSG = "Failed to credit units. Your wallet refund is being processed by our team."
+
+/** The first issuance call errored. Decide, safely, whether to refund. The first call may still be
+ *  queued on the platform-wide advisory lock server-side (client timed out), so a landed-check alone
+ *  can race it. Re-invoke the same idempotent RPC ONCE with the same ref: it waits on the same lock,
+ *  so any earlier transaction has finished when it returns.
+ *   - retry ok (credited / pending / duplicate) -> units are delivered, never refund
+ *   - retry errors AND ref not landed -> refund
+ *   - landed-check errors -> unknown: no refund, alert admins */
+async function settleFailedIssue(
+  userId: string, accountId: string, units: number, ref: string, amount: number
+): Promise<PurchaseResult> {
+  let retry: PurchaseResult | null = null
+  try {
+    retry = await issueUnits(accountId, units, "bundle_wallet", ref, amount)
+  } catch (e) {
+    console.error("[SMS-REFUND] retry issuance threw:", e instanceof Error ? e.message : e)
+  }
+  if (retry?.ok && retry.outcome !== "duplicate") return retry
+
+  const landed = await refLanded(ref)
+  if (landed === "credited" || landed === "pending") {
+    await recordRevenue(ref, amount)
+    return { ok: true, outcome: landed, unitsCredited: landed === "credited" ? units : 0, pending: landed === "pending" }
+  }
+  if (landed === "unknown" || retry?.ok) {
+    // unknown, or a "duplicate" whose row we cannot see: never refund what may have been delivered
+    await alertManualRefund(userId, amount, "could not confirm whether units landed")
+    return { ok: false, error: "Failed to credit units" }
+  }
+  const refunded = await refundWalletPurchase(userId, amount, ref)
+  return { ok: false, error: refunded ? "Failed to credit units (refunded)" : REFUND_FAILED_MSG }
 }
 
 /** Ask a person to look at a wallet-paid purchase by hand. Message carries user id and amount only. */
@@ -227,17 +262,7 @@ export async function purchaseBundleViaWallet(userId: string, accountId: string,
     // The issuance RPC errored. If the credit actually landed (committed but the response
     // was lost), refunding would hand back cash for units the user kept — so only refund
     // when the ref is absent from BOTH the ledger and the pending table.
-    const landed = await refLanded(ref)
-    if (landed === "unknown") {
-      await alertManualRefund(userId, Number(b.price_ghs), "could not confirm whether units landed")
-      return { ok: false, error: "Failed to credit units" }
-    }
-    if (!landed) {
-      await refundWalletPurchase(userId, Number(b.price_ghs), ref)
-      return { ok: false, error: "Failed to credit units (refunded)" }
-    }
-    await recordRevenue(ref, Number(b.price_ghs))
-    return { ok: true, outcome: landed, unitsCredited: landed === "credited" ? b.units : 0, pending: landed === "pending" }
+    return settleFailedIssue(userId, accountId, b.units, ref, Number(b.price_ghs))
   }
   return res
 }
@@ -287,17 +312,8 @@ export async function purchaseUnitsByQuantity(
   const ref = `wallet-qty-${userId}-${accountId}-${Date.now()}`
   const res = await issueUnits(accountId, credits, "bundle_wallet", ref, cost)
   if (!res.ok) {
-    const landed = await refLanded(ref)
-    if (landed === "unknown") {
-      await alertManualRefund(userId, cost, "could not confirm whether units landed")
-      return { ok: false, error: "Failed to credit units" }
-    }
-    if (!landed) {
-      await refundWalletPurchase(userId, cost, ref)
-      return { ok: false, error: "Failed to credit units (refunded)" }
-    }
-    await recordRevenue(ref, cost)
-    return { ok: true, outcome: landed, unitsCredited: landed === "credited" ? credits : 0, pending: landed === "pending", cost }
+    const settled = await settleFailedIssue(userId, accountId, credits, ref, cost)
+    return settled.ok ? { ...settled, cost } : settled
   }
   return { ...res, cost }
 }
