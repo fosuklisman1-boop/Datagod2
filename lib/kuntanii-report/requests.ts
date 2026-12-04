@@ -36,7 +36,8 @@ export async function createBuyerRequest(
   if (oErr) return { ok: false, status: 502, error: "Something went wrong, please try again" }
   if (!order) return { ok: false, status: 404, error: NOT_FOUND }
 
-  const { data: shop } = await db.from("user_shops").select("id,subdomain,shop_slug").eq("id", order.shop_id).maybeSingle()
+  const { data: shop, error: sErr } = await db.from("user_shops").select("id,subdomain,shop_slug").eq("id", order.shop_id).maybeSingle()
+  if (sErr) return { ok: false, status: 502, error: "Something went wrong, please try again" }
   const handle = sanitizeShopHandle(input.shopSlug)
   if (!shop || !handle || (sanitizeShopHandle(shop.subdomain ?? "") !== handle && sanitizeShopHandle(shop.shop_slug ?? "") !== handle)) {
     return { ok: false, status: 404, error: NOT_FOUND }
@@ -70,6 +71,8 @@ export async function createBuyerRequest(
 }
 
 export async function listPendingRequests(input: { shopId?: string }, deps: FileDeps = {}) {
+  // Fail closed: only an undefined shopId means "all shops" (admin callers).
+  if (input.shopId !== undefined && !input.shopId) throw new Error("shopId required")
   const db = dbOf(deps) as any
   const { data: reqs, error } = await db
     .from("kuntanii_report_requests")
@@ -164,6 +167,19 @@ export async function decideRequest(
       deps,
     )
     if (!res.ok) {
+      if (res.reason === "report_open" || res.reason === "already_reported") {
+        // Someone (likely a concurrent confirm) already filed: never dismiss for these.
+        const { data: found } = await db
+          .from("kuntanii_not_received_reports")
+          .select("id")
+          .eq("tracking_id", req.tracking_id)
+          .limit(1)
+        if (found?.length) {
+          const s = await settle({ status: "filed", report_id: found[0].id })
+          return s && s.ok === false && s.status === 502 ? s : { ok: true }
+        }
+        return { ok: false, status: res.status, error: res.error }
+      }
       if (res.status === 400 && res.reason !== "filing_failed") {
         return (await settle({ status: "dismissed", dismiss_reason: res.reason })) ?? { ok: false, status: 400, error: res.error }
       }
@@ -175,7 +191,8 @@ export async function decideRequest(
       .eq("tracking_id", req.tracking_id)
       .limit(1)
     const failed = await settle({ status: "filed", report_id: filed?.[0]?.id ?? null })
-    if (failed) return failed
+    // A lost pending-guard (409) after a successful filing still means the report was filed.
+    if (failed && failed.ok === false && failed.status !== 409) return failed
     return { ok: true, reportReference: res.reportReference }
   } catch (e) {
     return { ok: false, status: 502, error: e instanceof Error ? e.message : "Filing failed" }

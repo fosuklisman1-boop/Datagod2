@@ -143,6 +143,24 @@ describe("decideRequest", () => {
     expect(file).not.toHaveBeenCalled()
     expect(db.tables.kuntanii_report_requests[0]).toMatchObject({ status: "dismissed", dismiss_reason: "too_soon" })
   })
+  it("concurrent confirm: request ends filed, file called once, loser still ok", async () => {
+    const db = mk({ kuntanii_report_requests: [pendingReq()] })
+    let second: any
+    const file = vi.fn().mockImplementation(async () => {
+      db.tables.kuntanii_not_received_reports.push({ id: "repX", tracking_id: "t1", dispute_status: "open", report_reference: "REF" })
+      // a second confirm lands while the first is still talking to the supplier
+      second = await decideRequest({ ...base, decision: "confirm", actor: "admin" }, { db, file, now })
+      return { ok: true, reportReference: "REF" }
+    })
+    const first = await decideRequest({ ...base, decision: "confirm", actor: "admin" }, { db, file, now })
+    expect(second).toEqual({ ok: true })
+    expect(first).toEqual({ ok: true, reportReference: "REF" })
+    expect(file).toHaveBeenCalledTimes(1)
+    expect(db.tables.kuntanii_report_requests[0]).toMatchObject({ status: "filed", report_id: "repX" })
+  })
+  it("listPendingRequests rejects an empty shopId", async () => {
+    await expect(listPendingRequests({ shopId: "" }, { db: mk() })).rejects.toThrow()
+  })
   it("supplier failure leaves request pending", async () => {
     const db = mk({ kuntanii_report_requests: [pendingReq()] })
     const file = vi.fn().mockResolvedValue({ ok: false, status: 409, error: "busy" })
