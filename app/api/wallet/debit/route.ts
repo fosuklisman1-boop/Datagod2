@@ -94,7 +94,7 @@ export async function POST(request: NextRequest) {
     // Verify the order BEFORE any money moves.
     const { data: shopOrder, error: shopOrderError } = await supabase
       .from("shop_orders")
-      .select("id, shop_id, profit_amount, parent_shop_id, parent_profit_amount, network, volume_gb, customer_phone, customer_email, customer_name, total_price, queue, payment_status")
+      .select("id, shop_id, profit_amount, parent_shop_id, parent_profit_amount, network, volume_gb, customer_phone, customer_email, customer_name, total_price, queue, payment_status, order_status")
       .eq("id", orderId)
       .maybeSingle()
 
@@ -267,7 +267,9 @@ export async function POST(request: NextRequest) {
           .from("shop_orders")
           .update({
             payment_status: "completed",
-            order_status: "pending", // Keep as pending for admin to process
+            // Keep as pending for admin to process, but never write over a terminal status:
+            // enforce_order_state_machine would refuse the whole update and leave the money taken.
+            ...(shopOrder.order_status === "completed" || shopOrder.order_status === "reversed" ? {} : { order_status: "pending" }),
             updated_at: new Date().toISOString(),
           })
           .eq("id", orderId)

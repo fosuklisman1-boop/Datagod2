@@ -89,10 +89,31 @@ describe("POST /api/orders/create-bulk: batch reference", () => {
     const refs = new Set(orderRows.map((r) => r.batch_reference))
     expect(refs.size).toBe(1)
     const ref = [...refs][0]
-    expect(ref).toMatch(/^BULK-\d+$/)
+    expect(ref).toMatch(/^BULK-\d+-[0-9a-f]{6}$/)
 
     expect(db.state.inserts.transactions.flat()[0].reference_id).toBe(ref)
     const notif = db.state.inserts.notifications.flat()[0]
     expect(notif.reference_id).toBe(ref)
+  })
+
+  it("two batches in the same millisecond get different references", async () => {
+    const spy = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000)
+    try {
+      const refs: string[] = []
+      for (const phone of ["0204123456", "0204123457"]) {
+        db.state.inserts = {}
+        const req = new Request("http://x/api/orders/create-bulk", {
+          method: "POST",
+          headers: { authorization: "Bearer tok", "content-type": "application/json" },
+          body: JSON.stringify({ network: NETWORK, orders: [{ phone_number: phone, volume_gb: 1, network: NETWORK, price: 1 }] }),
+        })
+        expect((await POST(req as any)).status).toBe(200)
+        refs.push(db.state.inserts.orders.flat()[0].batch_reference)
+      }
+      expect(refs[0]).not.toBe(refs[1])
+      expect(refs.every((r) => r.startsWith("BULK-1800000000000-"))).toBe(true)
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

@@ -49,6 +49,14 @@ function builder(table: string) {
       if (matched.some((r) => r.payment_status === "completed" && "payment_status" in patch && patch.payment_status !== "completed")) {
         return { data: null, error: { code: "23514", message: "payment_status cannot leave completed" } }
       }
+      // prod trigger enforce_order_state_machine: order_status 'completed'/'reversed' cannot change to another value
+      if (
+        matched.some(
+          (r) => (r.order_status === "completed" || r.order_status === "reversed") && "order_status" in patch && patch.order_status !== r.order_status,
+        )
+      ) {
+        return { data: null, error: { code: "23514", message: "order_status cannot leave a terminal state" } }
+      }
       matched.forEach((r) => Object.assign(r, patch)) // atomic: sync compare-and-set
       return { data: wantRows ? matched.map((r) => ({ id: r.id })) : null, error: null }
     }
@@ -177,6 +185,19 @@ describe("POST /api/wallet/debit verifies the order before moving money", () => 
     const res = await post({ amount: 10.005, orderId: ORDER_ID })
     expect(res.status).toBe(200)
     expect(deductCalls()).toHaveLength(1)
+  })
+
+  it("an unpaid order whose order_status is already terminal is paid without touching order_status", async () => {
+    for (const terminal of ["completed", "reversed"]) {
+      vi.clearAllMocks()
+      h.rpcCalls = []
+      h.db.transactions = []
+      h.db.shop_orders = [baseOrder({ order_status: terminal })]
+      const res = await post({ amount: 10, orderId: ORDER_ID })
+      expect(res.status).toBe(200)
+      expect(h.db.shop_orders[0]).toMatchObject({ payment_status: "completed", order_status: terminal })
+      expect(notifyAdmins).not.toHaveBeenCalled()
+    }
   })
 
   it("missing orderId -> 400, no debit", async () => {

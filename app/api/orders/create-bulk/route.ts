@@ -206,7 +206,8 @@ export async function POST(request: NextRequest) {
     console.log(`[BULK-ORDERS] Found ${blacklistedPhones.size} blacklisted phone(s)`)
 
     // One reference for the whole batch: stored on every order row, the debit transaction and the notification.
-    const batchRef = `BULK-${Date.now()}`
+    // The random suffix keeps two batches of one user in the same millisecond from sharing a reference.
+    const batchRef = `BULK-${Date.now()}-${crypto.randomUUID().replace(/-/g, "").slice(0, 6)}`
 
     // Build verified order records
     const ordersToInsert = orders.map((order: BulkOrderData) => {
