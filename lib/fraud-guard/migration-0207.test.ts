@@ -108,4 +108,17 @@ describe.skipIf(!PGliteCtor)("0207 in PGlite", () => {
     const u = await db.query(`select role from public.users where id='${U1}'`)
     expect(u.rows[0].role).toBe("dealer")
   }, 60_000)
+
+  it("logs the writing role (not the definer) and the insert path", async () => {
+    const db = await fresh()
+    await db.exec(migration())
+    await db.exec(`SET ROLE service_role; UPDATE public.users SET role='admin' WHERE id='${U1}'; RESET ROLE;`)
+    const r = await db.query("select db_user from public.fraud_guard_role_changes where op='update'")
+    expect(r.rows).toHaveLength(1)
+    expect(r.rows[0].db_user).toBe("service_role")
+    await db.exec(`INSERT INTO public.users(id, role) VALUES ('00000000-0000-4000-8000-000000000002', 'user')`)
+    const i = await db.query("select old_role, new_role from public.fraud_guard_role_changes where op='insert'")
+    expect(i.rows).toHaveLength(1)
+    expect(i.rows[0]).toMatchObject({ old_role: null, new_role: "user" })
+  }, 60_000)
 })

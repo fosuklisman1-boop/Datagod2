@@ -136,11 +136,12 @@ AS $fn$
 BEGIN
   BEGIN
     IF TG_OP = 'INSERT' OR OLD.role IS DISTINCT FROM NEW.role THEN
-      INSERT INTO public.fraud_guard_role_changes (user_id, old_role, new_role, op)
+      INSERT INTO public.fraud_guard_role_changes (user_id, old_role, new_role, op, db_user)
       VALUES (NEW.id,
               CASE WHEN TG_OP = 'INSERT' THEN NULL ELSE OLD.role END,
               NEW.role,
-              CASE WHEN TG_OP = 'INSERT' THEN 'insert' ELSE 'update' END);
+              CASE WHEN TG_OP = 'INSERT' THEN 'insert' ELSE 'update' END,
+              coalesce(nullif(current_setting('role', true), 'none'), session_user)::text);
     END IF;
   EXCEPTION WHEN OTHERS THEN
     RETURN NULL;
