@@ -1435,14 +1435,28 @@ export async function handleChargeSuccess(data: ChargeEventData): Promise<NextRe
         // failed subscription insert must not leave a dealer with no record.
         // A replay may heal a half-finished earlier attempt (paid active subscription, role still 'user'):
         // role only, no SMS, no notification, no insert. Any other role is left alone.
-        const healRoleOnReplay = async (sub: { status?: string } | null) => {
-          if (sub?.status !== "active") return
+        // Heals only a recent (60 min), unexpired, active subscription owned by this user, so an admin who
+        // later set the user back to 'user' is not re-promoted. The row's updated_at is touched so the
+        // fraud rule (0210) sees the promotion as backed by a fresh subscription.
+        const healRoleOnReplay = async (
+          sub: { id?: string; user_id?: string; status?: string; end_date?: string; created_at?: string } | null,
+        ) => {
+          if (!sub || sub.user_id !== upgradeUserId || sub.status !== "active") return
+          const nowMs = Date.now()
+          const endMs = new Date(sub.end_date ?? "").getTime()
+          const createdMs = new Date(sub.created_at ?? "").getTime()
+          if (!(endMs > nowMs) || !(createdMs >= nowMs - 60 * 60 * 1000)) return
           const { data: current } = await supabase.from("users").select("role").eq("id", upgradeUserId).maybeSingle()
           if (current?.role !== "user") return
           const { error: healError } = await supabase.from("users").update({ role: "dealer", updated_at: new Date().toISOString() }).eq("id", upgradeUserId).eq("role", "user")
-          if (healError) console.error(`[WEBHOOK] Dealer role heal failed: reference ${reference}: ${healError.message}`)
+          if (healError) {
+            console.error(`[WEBHOOK] Dealer role heal failed: reference ${reference}: ${healError.message}`)
+            return
+          }
+          if (sub.id) await supabase.from("user_subscriptions").update({ updated_at: new Date().toISOString() }).eq("id", sub.id)
         }
-        const { data: existingSub } = await supabase.from("user_subscriptions").select("id, status").eq("payment_reference", reference).maybeSingle()
+        const subColumns = "id, user_id, status, end_date, created_at"
+        const { data: existingSub } = await supabase.from("user_subscriptions").select(subColumns).eq("payment_reference", reference).maybeSingle()
         if (existingSub) {
           await healRoleOnReplay(existingSub)
           return alreadyProcessedResponse("completed")
@@ -1468,11 +1482,14 @@ export async function handleChargeSuccess(data: ChargeEventData): Promise<NextRe
                 payment_reference: reference,
                 amount_paid: amount / 100,
               }])).error
+          // 23505 with this reference's row present: a concurrent delivery saved it, already processed, no alert.
+          // Row not found (another constraint, or the read failed): that is a real failure, handled below.
           if (subscriptionInsertError?.code === "23505") {
-            // The same reference was saved by a concurrent delivery: already processed, no alert.
-            const { data: dupSub } = await supabase.from("user_subscriptions").select("id, status").eq("payment_reference", reference).maybeSingle()
-            await healRoleOnReplay(dupSub)
-            return alreadyProcessedResponse("completed")
+            const { data: dupSub } = await supabase.from("user_subscriptions").select(subColumns).eq("payment_reference", reference).maybeSingle()
+            if (dupSub) {
+              await healRoleOnReplay(dupSub)
+              return alreadyProcessedResponse("completed")
+            }
           }
           if (subscriptionInsertError) {
             // Paid, but no subscription row: do not grant the role. 200 so the gateway stops retrying.

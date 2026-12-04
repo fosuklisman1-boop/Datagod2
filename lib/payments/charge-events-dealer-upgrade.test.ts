@@ -22,7 +22,12 @@ const h = vi.hoisted(() => {
         eq: (c: string, v: unknown) => { filters.push(r => r[c] === v); return q },
         neq: (c: string, v: unknown) => { filters.push(r => r[c] !== v); return q },
         in: (c: string, vs: unknown[]) => { filters.push(r => vs.includes(r[c])); return q },
-        update: (p: Row) => { patch = p; if (table === "users") ops.push("users.update:" + JSON.stringify(p.role)); return q },
+        update: (p: Row) => {
+          patch = p
+          if (table === "users") ops.push("users.update:" + JSON.stringify(p.role))
+          if (table === "user_subscriptions") ops.push("user_subscriptions.update")
+          return q
+        },
         insert: (ins: Row[]) => {
           inserted = true
           ops.push(`${table}.insert`)
@@ -81,6 +86,15 @@ function seed(reference: string) {
   h.tables.users = [{ id: USER, role: "user", phone_number: "0200000111" }]
 }
 
+/** A fresh, active, owned subscription row (a half-finished earlier attempt). */
+const sub = (ref: string, over: Record<string, any> = {}) => ({
+  id: "s1", user_id: USER, plan_id: PLAN, payment_reference: ref, status: "active",
+  end_date: new Date(Date.now() + 30 * 86400000).toISOString(),
+  created_at: new Date(Date.now() - 60000).toISOString(),
+  updated_at: "2020-01-01T00:00:00.000Z",
+  ...over,
+})
+
 const pay = (reference: string) =>
   handleChargeSuccess({ reference, amount: 10000, id: 5, status: "success", metadata: { type: "dealer_upgrade", userId: USER, planId: PLAN } })
 
@@ -101,7 +115,7 @@ describe("dealer upgrade order of operations", () => {
   it("replayed reference with an existing subscription: no role write, no side effects", async () => {
     seed("REF-1")
     h.tables.users[0].role = "dealer"
-    h.tables.user_subscriptions = [{ id: "s1", user_id: USER, plan_id: PLAN, payment_reference: "REF-1", status: "active" }]
+    h.tables.user_subscriptions = [sub("REF-1")]
     const res = await pay("REF-1")
     expect(roleWrites()).toEqual([])
     expect(h.ops).not.toContain("user_subscriptions.insert")
@@ -115,7 +129,7 @@ describe("dealer upgrade order of operations", () => {
 
   it("replay with an active sub and role 'user' heals the role only: no SMS, notification or insert", async () => {
     seed("REF-H1")
-    h.tables.user_subscriptions = [{ id: "s1", user_id: USER, plan_id: PLAN, payment_reference: "REF-H1", status: "active" }]
+    h.tables.user_subscriptions = [sub("REF-H1")]
     const res = await pay("REF-H1")
     expect(h.tables.users[0].role).toBe("dealer")
     expect(roleWrites()).toEqual(['users.update:"dealer"'])
@@ -126,9 +140,51 @@ describe("dealer upgrade order of operations", () => {
     expect(await res!.json()).toEqual({ received: true })
   })
 
+  it("heal touches the subscription's updated_at so the fraud rule sees it", async () => {
+    seed("REF-T")
+    h.tables.user_subscriptions = [sub("REF-T")]
+    await pay("REF-T")
+    expect(h.tables.users[0].role).toBe("dealer")
+    expect(h.ops).toContain("user_subscriptions.update")
+    expect(new Date(h.tables.user_subscriptions[0].updated_at).getTime()).toBeGreaterThan(Date.now() - 60000)
+  })
+
+  it("replay of a subscription owned by another user: no heal", async () => {
+    seed("REF-O")
+    h.tables.user_subscriptions = [sub("REF-O", { user_id: "99999999-9999-4999-8999-999999999999" })]
+    await pay("REF-O")
+    expect(roleWrites()).toEqual([])
+    expect(h.tables.users[0].role).toBe("user")
+  })
+
+  it("replay of a subscription created 2 hours ago: no heal", async () => {
+    seed("REF-OLD2")
+    h.tables.user_subscriptions = [sub("REF-OLD2", { created_at: new Date(Date.now() - 2 * 3600000).toISOString() })]
+    await pay("REF-OLD2")
+    expect(roleWrites()).toEqual([])
+    expect(h.ops).not.toContain("user_subscriptions.update")
+  })
+
+  it("replay of an active subscription whose end_date has passed: no heal", async () => {
+    seed("REF-EXP")
+    h.tables.user_subscriptions = [sub("REF-EXP", { end_date: new Date(Date.now() - 1000).toISOString() })]
+    await pay("REF-EXP")
+    expect(roleWrites()).toEqual([])
+  })
+
+  it("23505 but the subscription cannot be found (another constraint): alert admins, no role, order_closed", async () => {
+    seed("REF-X")
+    h.state.subInsertError = { message: "violates some other unique constraint", code: "23505" }
+    const res = await pay("REF-X")
+    expect(roleWrites()).toEqual([])
+    expect(h.notifyAdmins).toHaveBeenCalledTimes(1)
+    expect(h.notifyAdmins.mock.calls[0][1]).toBe("dealer_upgrade_subscription_failed")
+    expect(await res!.json()).toEqual({ received: true, order_closed: true })
+  })
+
   it("replay with an inactive sub does not heal", async () => {
     seed("REF-H4")
-    h.tables.user_subscriptions = [{ id: "s1", user_id: USER, plan_id: PLAN, payment_reference: "REF-H4", status: "expired" }]
+    h.tables.user_subscriptions = [sub("REF-H4", { status: "expired" })]
     await pay("REF-H4")
     expect(roleWrites()).toEqual([])
     expect(h.tables.users[0].role).toBe("user")
@@ -137,7 +193,7 @@ describe("dealer upgrade order of operations", () => {
   it("replay with role 'admin' makes no write", async () => {
     seed("REF-H2")
     h.tables.users[0].role = "admin"
-    h.tables.user_subscriptions = [{ id: "s1", user_id: USER, plan_id: PLAN, payment_reference: "REF-H2", status: "active" }]
+    h.tables.user_subscriptions = [sub("REF-H2")]
     await pay("REF-H2")
     expect(roleWrites()).toEqual([])
     expect(h.tables.users[0].role).toBe("admin")
@@ -146,14 +202,14 @@ describe("dealer upgrade order of operations", () => {
   it("replay with role 'dealer' makes no write", async () => {
     seed("REF-H3")
     h.tables.users[0].role = "dealer"
-    h.tables.user_subscriptions = [{ id: "s1", user_id: USER, plan_id: PLAN, payment_reference: "REF-H3", status: "active" }]
+    h.tables.user_subscriptions = [sub("REF-H3")]
     await pay("REF-H3")
     expect(roleWrites()).toEqual([])
   })
 
   it("insert fails with 23505 (concurrent duplicate): no admin alert, already processed, role healed", async () => {
     seed("REF-D")
-    h.tables.user_subscriptions = [{ id: "s1", user_id: USER, plan_id: PLAN, payment_reference: "REF-D", status: "active" }]
+    h.tables.user_subscriptions = [sub("REF-D")]
     h.state.hideFirstSubLookup = true
     h.state.subInsertError = { message: "duplicate key", code: "23505" }
     const res = await pay("REF-D")
