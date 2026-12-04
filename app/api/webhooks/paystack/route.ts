@@ -3,6 +3,7 @@ import { createClient } from "@supabase/supabase-js"
 import crypto from "crypto"
 import { handleChargeSuccess, handleChargeFailed } from "@/lib/payments/charge-events"
 import { notifyWithdrawalCompleted } from "@/lib/admin-actions/withdrawal-hook"
+import { disputeFromEvent, recordDispute } from "@/lib/fraud-guard/paystack-capture"
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!
 const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY!
@@ -53,6 +54,13 @@ export async function POST(request: NextRequest) {
           ? await handleChargeFailed(event.data)
           : null
     if (res) return res
+
+    // Fraud Guard (watch only): record dispute notices after the signature check. recordDispute never throws.
+    if (typeof event.event === "string" && event.event.startsWith("charge.dispute.")) {
+      const dispute = disputeFromEvent(event)
+      if (dispute) await recordDispute(supabase, dispute)
+      return NextResponse.json({ received: true })
+    }
 
     if (
       event.event === "transfer.success" ||

@@ -12,6 +12,7 @@ import { sendPushToUser } from "@/lib/push-service"
 import { getInternalBaseUrl } from "@/lib/internal-url"
 import { notifyAdminsNewResultsCheckRequest } from "@/lib/results-checker-service"
 import { alertClosedOrderPayment, isClosedUnpaidShopOrder } from "./closed-order"
+import { recordPaymentDetails } from "@/lib/fraud-guard/paystack-capture"
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!
 const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY!
@@ -1076,6 +1077,16 @@ export async function handleChargeSuccess(data: ChargeEventData): Promise<NextRe
       updated_at: new Date().toISOString(),
     })
     .eq("id", paymentData.id)
+
+  // Fraud Guard (watch only): keep the non-sensitive channel/card fields. Paystack only (Hubtel payloads carry none).
+  // recordPaymentDetails swallows its own errors; the try/catch is a second guard so this can never reach the payment.
+  if (!viaHubtel) {
+    try {
+      await recordPaymentDetails(supabase, reference, data)
+    } catch {
+      /* never affects the payment */
+    }
+  }
 
   // Update payment_attempts
   try {
