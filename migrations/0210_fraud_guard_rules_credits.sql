@@ -7,7 +7,7 @@
 --   C1 wallet_topup: a completed wallet_payments row for the same user and reference, credit <= amount_received - fee (amount_received is
 --      only stamped by the webhook and the verify route, so the gross amount stands in when it is NULL)
 --   C2 refunds: order_refund, bill_refund, standard_bundle_refund, results_checker_refund, results_check_refund, airtime_refund,
---      refund_clawback_undo, sms_refund: each is proven by the row the real writer leaves (see the branches); airtime_refund twice = fail
+--      refund_clawback_undo, sms_refund, wallet_debit_refund: each is proven by the row the real writer leaves (see the branches); airtime_refund twice = fail
 --   C3 admin_operation: an admin_audit_log wallet_credit row for the user within 5 minutes
 --   C4 leaderboard_prize: a leaderboard_deliveries row for the result named in the reference
 --   C5 momo_claim: a momo_transactions row claimed by the user for the txid in the reference
@@ -102,7 +102,7 @@ BEGIN
     v_rule := CASE
       WHEN r.source = 'wallet_topup' THEN 'C1'
       WHEN r.source IN ('order_refund', 'bill_refund', 'standard_bundle_refund', 'results_checker_refund', 'results_check_refund',
-                        'airtime_refund', 'refund_clawback_undo', 'sms_refund') THEN 'C2'
+                        'airtime_refund', 'refund_clawback_undo', 'sms_refund', 'wallet_debit_refund') THEN 'C2'
       WHEN r.source = 'admin_operation' THEN 'C3'
       WHEN r.source = 'leaderboard_prize' THEN 'C4'
       WHEN r.source = 'momo_claim' THEN 'C5'
@@ -125,7 +125,7 @@ BEGIN
       END IF;
 
     ELSIF r.source IN ('order_refund', 'bill_refund', 'standard_bundle_refund', 'results_checker_refund', 'results_check_refund',
-                       'airtime_refund', 'refund_clawback_undo', 'sms_refund') THEN
+                       'airtime_refund', 'refund_clawback_undo', 'sms_refund', 'wallet_debit_refund') THEN
       v_rule := 'C2';
 
       IF r.source = 'order_refund' THEN
@@ -262,6 +262,19 @@ BEGIN
                            WHERE d.user_id = r.user_id AND d.type = 'debit' AND d.reference_id = 'REFUND_CLAWBACK_' || v_code
                              AND d.source = 'refund_clawback' AND d.amount + 0.01 >= r.amount) THEN
           v_c := public.fraud_guard_v('fail', 'no matching clawback', jsonb_build_object('amount', r.amount));
+        END IF;
+
+      ELSIF r.source = 'wallet_debit_refund' THEN
+        -- refund-wallet-debit-<shop order id>-<attempt uuid>, written by /api/wallet/debit when the ledger row failed after the wallet was
+        -- debited: valid only against that user's own wallet_debit row for the order (reference_id = order id), at most that debit.
+        -- H3 does not apply: the refunded order was never completed.
+        v_uid := substring(r.reference_id from '^refund-wallet-debit-(' || v_re || ')-' || v_re || '$');
+        IF v_uid IS NULL THEN
+          v_c := public.fraud_guard_v('fail', 'unrecognised reference');
+        ELSIF NOT EXISTS (SELECT 1 FROM public.transactions d
+                           WHERE d.user_id = r.user_id AND d.type = 'debit' AND d.source = 'wallet_debit' AND d.reference_id = v_uid
+                             AND d.amount + 0.01 >= r.amount) THEN
+          v_c := public.fraud_guard_v('fail', 'no matching debit', jsonb_build_object('amount', r.amount));
         END IF;
 
       ELSE

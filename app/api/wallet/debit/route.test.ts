@@ -10,6 +10,7 @@ const h = vi.hoisted(() => ({
   updateError: null as null | { table: string; error: any },
   insertError: null as null | { table: string; error: any },
   failNextUpdate: null as null | ((table: string, patch: Row) => boolean),
+  insertThrow: null as null | string,
 }))
 
 function builder(table: string) {
@@ -35,6 +36,7 @@ function builder(table: string) {
   const run = () => {
     const rows = (h.db[table] ||= [])
     if (op === "insert") {
+      if (h.insertThrow === table) throw new Error("insert blew up")
       if (h.insertError?.table === table) return { data: null, error: h.insertError.error }
       rows.push({ ...patch })
       return { data: null, error: null }
@@ -136,10 +138,13 @@ beforeEach(() => {
   h.updateError = null
   h.insertError = null
   h.failNextUpdate = null
+  h.insertThrow = null
   h.rpcImpl = (fn) =>
     fn === "deduct_wallet"
       ? { data: [{ old_balance: 100, new_balance: 90, new_total_spent: 10 }], error: null }
-      : { data: null, error: null }
+      : fn === "credit_wallet_safely"
+        ? { data: [{ new_balance: 100, old_balance: 90, transaction_id: "t", already_processed: false }], error: null }
+        : { data: null, error: null }
   createMTNOrder.mockResolvedValue({ success: true, order_id: "p-1", provider: "datakazina" })
 })
 
@@ -225,7 +230,89 @@ describe("POST /api/wallet/debit verifies the order before moving money", () => 
     expect(res.status).toBe(400)
     expect(h.db.shop_orders[0].payment_status).toBe("pending")
     const refund = h.rpcCalls.find((c) => c.fn === "credit_wallet_safely")
-    expect(refund?.args).toMatchObject({ p_user_id: "user-1", p_amount: 10, p_reference_id: `refund-wallet-debit-${ORDER_ID}` })
+    expect(refund?.args).toMatchObject({ p_user_id: "user-1", p_amount: 10 })
+    expect(refund?.args.p_reference_id).toMatch(/^refund-wallet-debit-order-1-[0-9a-f-]{36}$/)
+    expect(refund?.args.p_source).toBe("wallet_debit_refund")
+    expect(notifyAdmins).not.toHaveBeenCalled()
+  })
+
+  it("two failed attempts on one order produce two distinct refund references", async () => {
+    h.insertError = { table: "transactions", error: { message: "nope" } }
+    await post({ amount: 10, orderId: ORDER_ID })
+    await post({ amount: 10, orderId: ORDER_ID })
+    const refs = h.rpcCalls.filter((c) => c.fn === "credit_wallet_safely").map((c) => c.args.p_reference_id)
+    expect(refs).toHaveLength(2)
+    expect(new Set(refs).size).toBe(2)
+    expect(h.db.shop_orders[0].payment_status).toBe("pending")
+  })
+
+  it("refund already_processed: no release, admins alerted, post-debit 500", async () => {
+    h.insertError = { table: "transactions", error: { message: "nope" } }
+    h.rpcImpl = (fn) =>
+      fn === "deduct_wallet"
+        ? { data: [{ old_balance: 100, new_balance: 90, new_total_spent: 10 }], error: null }
+        : { data: [{ already_processed: true }], error: null }
+    const res = await post({ amount: 10, orderId: ORDER_ID })
+    expect(res.status).toBe(500)
+    expect(h.db.shop_orders[0].payment_status).toBe("processing")
+    expect(notifyAdmins).toHaveBeenCalledTimes(1)
+    expect(String(notifyAdmins.mock.calls[0][0])).toContain(ORDER_ID)
+  })
+
+  it("refund RPC error: no release, admins alerted, post-debit 500", async () => {
+    h.insertError = { table: "transactions", error: { message: "nope" } }
+    h.rpcImpl = (fn) =>
+      fn === "deduct_wallet"
+        ? { data: [{ old_balance: 100, new_balance: 90, new_total_spent: 10 }], error: null }
+        : { data: null, error: { message: "rpc down" } }
+    const res = await post({ amount: 10, orderId: ORDER_ID })
+    expect(res.status).toBe(500)
+    expect(h.db.shop_orders[0].payment_status).toBe("processing")
+    expect(notifyAdmins).toHaveBeenCalledTimes(1)
+  })
+
+  it("an exception after the debit alerts admins, keeps the claim, no refund, 500", async () => {
+    h.insertThrow = "transactions"
+    const res = await post({ amount: 10, orderId: ORDER_ID })
+    expect(res.status).toBe(500)
+    expect(deductCalls()).toHaveLength(1)
+    expect(h.rpcCalls.find((c) => c.fn === "credit_wallet_safely")).toBeUndefined()
+    expect(h.db.shop_orders[0].payment_status).toBe("processing")
+    expect(notifyAdmins).toHaveBeenCalledTimes(1)
+    const msg = String(notifyAdmins.mock.calls[0][0])
+    expect(msg).toContain(ORDER_ID)
+    expect(msg).not.toContain("0240000000")
+  })
+
+  it("an exception before the debit releases the claim", async () => {
+    h.rpcImpl = () => {
+      throw new Error("rpc threw")
+    }
+    const res = await post({ amount: 10, orderId: ORDER_ID })
+    expect(res.status).toBe(500)
+    expect(h.db.shop_orders[0].payment_status).toBe("pending")
+    expect(notifyAdmins).not.toHaveBeenCalled()
+  })
+
+  it("non-finite or non-numeric amount -> 400, no debit", async () => {
+    for (const amount of ["abc", null, "Infinity", {}]) {
+      const res = await post({ amount, orderId: ORDER_ID })
+      expect(res.status).toBe(400)
+    }
+    expect(deductCalls()).toHaveLength(0)
+  })
+
+  it("debits the order's total_price, not the client amount", async () => {
+    await post({ amount: 10.005, orderId: ORDER_ID })
+    expect(deductCalls()[0].args.p_amount).toBe(10)
+    expect(h.db.transactions[0].amount).toBe(10)
+  })
+
+  it("payment already in progress -> 409 'Payment already in progress'", async () => {
+    h.db.shop_orders = [baseOrder({ payment_status: "processing" })]
+    const res = await post({ amount: 10, orderId: ORDER_ID })
+    expect(res.status).toBe(409)
+    expect((await res.json()).error).toBe("Payment already in progress")
   })
 
   it("insufficient balance leaves the order NOT completed (trigger forbids leaving completed)", async () => {

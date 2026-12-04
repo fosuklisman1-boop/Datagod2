@@ -315,6 +315,26 @@ describe.skipIf(!PGliteCtor)("0210 in PGlite", () => {
     expect(e.map((x: any) => `${x.subject_id}:${x.reason}`).sort()).toEqual([`${orphan}:no matching clawback`, `${issued}:units were issued`].sort())
   }, 60_000)
 
+  it("C2: wallet_debit_refund needs the user's own wallet_debit for that order and must not exceed it", async () => {
+    const db = await fresh()
+    const att = (n: number) => id(300 + n) // per-attempt uuid
+    await db.exec(`INSERT INTO public.transactions(user_id, type, source, reference_id, amount) VALUES
+      ('${U}', 'debit', 'wallet_debit', '${id(81)}', 10),
+      ('${V}', 'debit', 'wallet_debit', '${id(83)}', 10)`)
+    const ok = await credit(db, { source: "wallet_debit_refund", ref: `refund-wallet-debit-${id(81)}-${att(1)}`, amount: 10, minsAgo: 60 })
+    const okTol = await credit(db, { source: "wallet_debit_refund", ref: `refund-wallet-debit-${id(81)}-${att(2)}`, amount: 10.005, minsAgo: 59 })
+    const noDebit = await credit(db, { source: "wallet_debit_refund", ref: `refund-wallet-debit-${id(82)}-${att(3)}`, amount: 10, minsAgo: 58 })
+    const other = await credit(db, { source: "wallet_debit_refund", ref: `refund-wallet-debit-${id(83)}-${att(4)}`, amount: 10, minsAgo: 57 })
+    const over = await credit(db, { source: "wallet_debit_refund", ref: `refund-wallet-debit-${id(81)}-${att(5)}`, amount: 50, minsAgo: 56 })
+    expect(await credits(db)).toMatchObject({ evaluated: 5, fails: 3 })
+    const e = await events(db)
+    expect(e.some((x: any) => x.subject_id === ok || x.subject_id === okTol)).toBe(false)
+    expect(e.every((x: any) => x.rule === "C2")).toBe(true)
+    expect(e.map((x: any) => `${x.subject_id}:${x.reason}`).sort()).toEqual(
+      [`${noDebit}:no matching debit`, `${other}:no matching debit`, `${over}:no matching debit`].sort(),
+    )
+  }, 60_000)
+
   // ---------------- C3-C7 ----------------
   it("C3: an admin credit with an audit row 30 s later is clean; none is a fail", async () => {
     const db = await fresh()
@@ -393,6 +413,8 @@ describe.skipIf(!PGliteCtor)("0210 in PGlite", () => {
       ["results_check_refund", "refund-"], ["results_check_refund", null],
       ["refund_clawback_undo", "REFUND_CLAWBACK_UNDO_xyz"], ["refund_clawback_undo", null],
       ["sms_refund", "sms-refund-"], ["sms_refund", null],
+      ["wallet_debit_refund", "refund-wallet-debit-xyz"], ["wallet_debit_refund", null], ["wallet_debit_refund", `refund-wallet-debit-${UP}-${UP}`],
+      ["wallet_debit_refund", `refund-wallet-debit-${id(1)}`],
       ["leaderboard_prize", "LB-xyz"], ["leaderboard_prize", null], ["leaderboard_prize", `LB-${UP}`],
       ["momo_claim", "MOMO-"], ["momo_claim", null],
       ["debt_recovery", "RECOVERY_FOR_ORDER_xyz"], ["debt_recovery", null], ["debt_recovery", `RECOVERY_FOR_ORDER_${UP}`],
