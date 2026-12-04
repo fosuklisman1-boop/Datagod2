@@ -1431,18 +1431,14 @@ export async function handleChargeSuccess(data: ChargeEventData): Promise<NextRe
         ).catch((e: unknown) => console.warn("[WEBHOOK] Admin notify failed:", e))
         return orderClosedResponse()
       } else if (plan) {
-        // Update User Role
-        await supabase.from("users").update({ role: "dealer", updated_at: new Date().toISOString() }).eq("id", upgradeUserId)
-        await supabase.auth.admin.updateUserById(upgradeUserId, { user_metadata: { role: "dealer" } }).catch(() => {})
-
-        // Handle Subscription Record (Idempotent)
+        // Order: replay check, subscription row, then the role. A replay must not touch the role, and a
+        // failed subscription insert must not leave a dealer with no record.
         const { data: existingSub } = await supabase.from("user_subscriptions").select("id").eq("payment_reference", reference).maybeSingle()
-        if (!existingSub) {
+        if (existingSub) return alreadyProcessedResponse("completed")
+        {
           const endDate = new Date()
           endDate.setDate(endDate.getDate() + plan.duration_days)
-          
-          // The role is already set. An insert failure leaves a dealer with no expiry; DIAMOND's
-          // end date (past year 9999) always fails this way, so this logs rather than alerts.
+
           const { error: subscriptionInsertError } = await supabase.from("user_subscriptions").insert([{
             user_id: upgradeUserId,
             plan_id: planId,
@@ -1453,8 +1449,27 @@ export async function handleChargeSuccess(data: ChargeEventData): Promise<NextRe
             amount_paid: amount / 100,
           }])
           if (subscriptionInsertError) {
-            console.error(`[WEBHOOK] Dealer subscription row not saved: reference ${reference}: ${subscriptionInsertError.message}`)
+            // Paid, but no subscription row: do not grant the role. 200 so the gateway stops retrying.
+            console.error(`[WEBHOOK] Dealer subscription row not saved, role NOT granted: reference ${reference}: ${subscriptionInsertError.message}`)
+            await notifyAdmins(
+              `Dealer upgrade paid but the subscription was not saved, so the role was NOT granted. User ${upgradeUserId}. Upgrade by hand or refund. Ref: ${reference}`,
+              "dealer_upgrade_subscription_failed",
+              reference,
+            ).catch((e: unknown) => console.warn("[WEBHOOK] Admin notify failed:", e))
+            return orderClosedResponse()
           }
+
+          // Update User Role
+          const { error: roleUpdateError } = await supabase.from("users").update({ role: "dealer", updated_at: new Date().toISOString() }).eq("id", upgradeUserId)
+          if (roleUpdateError) {
+            console.error(`[WEBHOOK] Dealer role not saved after subscription: reference ${reference}: ${roleUpdateError.message}`)
+            await notifyAdmins(
+              `Dealer subscription saved but the role update failed. User ${upgradeUserId}. Set the role by hand. Ref: ${reference}`,
+              "dealer_upgrade_role_failed",
+              reference,
+            ).catch((e: unknown) => console.warn("[WEBHOOK] Admin notify failed:", e))
+          }
+          await supabase.auth.admin.updateUserById(upgradeUserId, { user_metadata: { role: "dealer" } }).catch(() => {})
 
           // Notify User
           await supabase.from("notifications").insert([{
