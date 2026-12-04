@@ -25,7 +25,11 @@ vi.mock("@/lib/kuntanii-report/requests", () => ({
   decideRequest: (...a: any[]) => decideRequest(...a),
 }))
 
-import { POST } from "./route"
+import { POST, maxDuration } from "./route"
+
+it("allows enough time for 50 sequential supplier calls", () => {
+  expect(maxDuration).toBe(300)
+})
 
 const ID1 = "11111111-1111-4111-8111-111111111111"
 const ID2 = "22222222-2222-4222-8222-222222222222"

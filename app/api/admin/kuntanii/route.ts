@@ -9,6 +9,8 @@ import { fileForOrder, fileForOrders } from "@/lib/kuntanii-report/file-for-orde
 import { decideRequest, listPendingRequests } from "@/lib/kuntanii-report/requests"
 
 export const dynamic = "force-dynamic"
+// report-orders files up to 50 supplier calls one after another.
+export const maxDuration = 300
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const MODES = ["normal", "instant"] as const

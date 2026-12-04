@@ -62,6 +62,7 @@ export async function fileForOrders(
     try {
       res = await fileOne({ ref, actor: input.actor, actorUserId: input.actorUserId }, db, file, deps.now)
     } catch (e) {
+      console.error("[kuntanii-report] bulk filing threw", refKey(ref), e instanceof Error ? e.message : e)
       res = { ok: false, status: 502, reason: "filing_failed", error: e instanceof Error ? e.message : "Filing failed" }
     }
     out.push({ key: refKey(ref), ...res })

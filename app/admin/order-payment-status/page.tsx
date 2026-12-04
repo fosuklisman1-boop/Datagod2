@@ -25,7 +25,7 @@ import { AutoFulfilPanel } from "@/components/admin/order-queue/auto-fulfil-pane
 import { BuyerReportRequests, type BuyerReportRequest } from "@/components/admin/order-queue/buyer-report-requests"
 import { BulkReportSummary, ReportNotReceivedAction, type BulkReportSummaryData } from "@/components/admin/order-queue/report-not-received-action"
 import { refKey, type ReportRef } from "@/lib/kuntanii-report/eligibility"
-import { bulkDisabled, chunk, eligibleSelected, ELIGIBILITY_CHUNK, kuntaniiRefsForRows, summarizeBulk, type Verdict } from "@/lib/kuntanii-report/admin-ui"
+import { bulkDisabled, chunk, eligibleSelected, ELIGIBILITY_CHUNK, kuntaniiRefsForRows, reportInBatches, summarizeBulk, type Verdict } from "@/lib/kuntanii-report/admin-ui"
 import type { ApprovalPreview } from "@/lib/order-queue/approval-preview"
 import { getProviderOptionsForNetwork, suppliersForNetworks, type SupplierOption } from "@/lib/order-queue/supplier-capability"
 import { buildSendBody, parseSupplierBalances, summarizeSelection, type SelectionSummary } from "@/lib/order-queue/confirm-summary"
@@ -321,15 +321,15 @@ function OrderPaymentStatusPageInner() {
     if (bulkDisabled(reportRefs.length)) return
     setReporting(true)
     try {
-      const r = await postKuntanii({ action: "report-orders", refs: reportRefs })
-      if (!r.ok || !Array.isArray(r.data?.results)) {
-        toast.error(r.data?.error || "Could not file the reports")
-      } else {
-        const summary = summarizeBulk(r.data.results)
-        setReportSummary(summary)
-        if (summary.failed.length === 0) toast.success(`${summary.filed} reports filed`)
-        else toast.warning(`${summary.filed} filed, ${summary.failed.length} not filed`)
-      }
+      // Batches of 10: one slow batch cannot lose the whole summary.
+      const results = await reportInBatches(reportRefs, async (batch) => {
+        const r = await postKuntanii({ action: "report-orders", refs: batch })
+        return { ok: r.ok, results: r.data?.results, error: r.data?.error }
+      })
+      const summary = summarizeBulk(results, selectedRows)
+      setReportSummary(summary)
+      if (summary.failed.length === 0) toast.success(`${summary.filed} reports filed`)
+      else toast.warning(`${summary.filed} filed, ${summary.failed.length} not filed`)
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Could not file the reports")
     } finally {

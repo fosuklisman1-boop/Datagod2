@@ -78,6 +78,15 @@ describe("fileForOrders", () => {
     await expect(fileForOrders({ refs, actor: "admin", actorUserId: "a1" }, { db: dbWith(), file: vi.fn(), now })).rejects.toThrow(RangeError)
   })
 
+  it("a throwing filing is logged with the ref key only, and becomes a 502 result", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {})
+    const file = vi.fn().mockRejectedValue(new Error("boom"))
+    const res = await fileForOrders({ refs: [ref("o1")], actor: "admin", actorUserId: "a1" }, { db: dbWith(), file, now })
+    expect(res[0]).toMatchObject({ key: "bulk:o1", ok: false, status: 502, reason: "filing_failed" })
+    expect(spy).toHaveBeenCalledWith("[kuntanii-report] bulk filing threw", "bulk:o1", "boom")
+    spy.mockRestore()
+  })
+
   it("files sequentially and keys results by refKey", async () => {
     const order: string[] = []
     let inflight = 0

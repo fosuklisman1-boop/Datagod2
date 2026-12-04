@@ -57,7 +57,7 @@ export function ReportNotReceivedAction({ orderLabel, onReport }: RowActionProps
 
 export type BulkReportSummaryData = {
   filed: number
-  failed: { key: string; reason: string; error: string }[]
+  failed: { key: string; reason: string; error: string; label: string }[]
 }
 
 /** Result of a bulk report: how many were filed and why the rest were not. */
@@ -81,7 +81,7 @@ export function BulkReportSummary({ summary, onDismiss }: { summary: BulkReportS
               <li key={f.key} className="flex items-start gap-1.5 break-words">
                 <AlertCircle className="mt-0.5 h-3 w-3 shrink-0 text-destructive" />
                 <span>
-                  <span className="font-mono">{f.key.split(":")[1]?.slice(0, 8) ?? f.key}</span> — {f.error}
+                  <span className="font-medium">{f.label}</span> — {f.error}
                 </span>
               </li>
             ))}

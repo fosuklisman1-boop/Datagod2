@@ -38,12 +38,55 @@ export function bulkDisabled(count: number): boolean {
   return count < 1 || count > MAX_BULK_REPORTS
 }
 
-export function summarizeBulk(results: BulkResult[]): { filed: number; failed: { key: string; reason: string; error: string }[] } {
+export type FailedReport = { key: string; reason: string; error: string; label: string }
+type LabelRow = { id: string; phoneNumber: string | null; network?: string | null; volumeGb?: string | null }
+
+/** Human label for a failed row: network, size and the phone's last 4 digits; a short ref when the row is unknown. */
+function failureLabel(key: string, rows: LabelRow[]): string {
+  const [type, id = key] = key.split(":")
+  const row = rows.find((r) => r.id === id)
+  const last4 = (row?.phoneNumber ?? "").replace(/\D/g, "").slice(-4)
+  if (row && last4) {
+    const size = row.volumeGb ? `${row.volumeGb}GB ` : ""
+    return `${row.network ? `${row.network} ` : ""}${size}to …${last4}`
+  }
+  return `${type} order ${id.slice(0, 8)}`
+}
+
+export function summarizeBulk(results: BulkResult[], rows: LabelRow[] = []): { filed: number; failed: FailedReport[] } {
   let filed = 0
-  const failed: { key: string; reason: string; error: string }[] = []
+  const failed: FailedReport[] = []
   for (const r of results) {
     if (r.ok) filed++
-    else failed.push({ key: r.key, reason: r.reason, error: r.error })
+    else failed.push({ key: r.key, reason: r.reason, error: r.error, label: failureLabel(r.key, rows) })
   }
   return { filed, failed }
+}
+
+/** Orders per report-orders call; keeps each call well inside the route's time limit. */
+export const REPORT_BATCH_SIZE = 10
+
+type BatchReply = { ok: boolean; results?: BulkResult[]; error?: string }
+
+/** Sends refs in batches (in order) and merges the replies. A bad batch fails only its own refs. */
+export async function reportInBatches(refs: ReportRef[], send: (batch: ReportRef[]) => Promise<BatchReply>): Promise<BulkResult[]> {
+  const out: BulkResult[] = []
+  for (const batch of chunk(refs, REPORT_BATCH_SIZE)) {
+    const failAll = (error: string): BulkResult[] =>
+      batch.map((ref) => ({ key: refKey(ref), ok: false as const, reason: "filing_failed", error }))
+    try {
+      const reply = await send(batch)
+      if (!reply.ok || !Array.isArray(reply.results)) {
+        out.push(...failAll(reply.error || "Could not file the reports"))
+        continue
+      }
+      const byKey = new Map(reply.results.map((r) => [r.key, r]))
+      for (const ref of batch) {
+        out.push(byKey.get(refKey(ref)) ?? { key: refKey(ref), ok: false, reason: "filing_failed", error: "No answer for this order" })
+      }
+    } catch (e) {
+      out.push(...failAll(e instanceof Error ? e.message : "Could not file the reports"))
+    }
+  }
+  return out
 }
