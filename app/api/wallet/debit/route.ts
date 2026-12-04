@@ -86,6 +86,67 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    if (!orderId || typeof orderId !== "string") {
+      return NextResponse.json({ error: "Order ID is required" }, { status: 400 })
+    }
+
+    // Verify the order BEFORE any money moves.
+    const { data: shopOrder, error: shopOrderError } = await supabase
+      .from("shop_orders")
+      .select("id, shop_id, profit_amount, parent_shop_id, parent_profit_amount, network, volume_gb, customer_phone, customer_email, customer_name, total_price, queue, payment_status")
+      .eq("id", orderId)
+      .maybeSingle()
+
+    if (shopOrderError) {
+      console.error("[WALLET-DEBIT] Order lookup error:", shopOrderError)
+      return NextResponse.json({ error: "Failed to verify order" }, { status: 500 })
+    }
+    if (!shopOrder) {
+      console.warn(`[WALLET-DEBIT] Order not found: ${orderId}`)
+      return NextResponse.json({ error: "Order not found" }, { status: 404 })
+    }
+    if (shopOrder.payment_status === "completed") {
+      console.warn(`[WALLET-DEBIT] Order already paid: ${orderId}`)
+      return NextResponse.json({ error: "Order already paid" }, { status: 409 })
+    }
+
+    const tolerance = 0.01 // Allow 1 pesewa tolerance for rounding
+    if (Math.abs(Number(amount) - Number(shopOrder.total_price)) > tolerance) {
+      console.error(`[WALLET-DEBIT] AMOUNT MISMATCH! Debit: ${amount}, Order Total: ${shopOrder.total_price}, Order ID: ${orderId}`)
+      return NextResponse.json({ error: "Payment amount mismatch" }, { status: 400 })
+    }
+
+    // Claim the order BEFORE debiting: a conditional compare-and-set of
+    // payment_status from the value we just read to 'completed'. Only one of
+    // two concurrent requests can win it, so the wallet is debited at most once
+    // per order. Any failure before the order is fully processed releases it.
+    const priorPaymentStatus: string | null = shopOrder.payment_status ?? null
+    let claimQuery = supabase
+      .from("shop_orders")
+      .update({ payment_status: "completed", updated_at: new Date().toISOString() })
+      .eq("id", orderId)
+    claimQuery = priorPaymentStatus === null
+      ? claimQuery.is("payment_status", null)
+      : claimQuery.eq("payment_status", priorPaymentStatus)
+    const { data: claimed, error: claimError } = await claimQuery.select("id")
+    if (claimError) {
+      console.error("[WALLET-DEBIT] Order claim error:", claimError)
+      return NextResponse.json({ error: "Failed to process payment. Please try again." }, { status: 500 })
+    }
+    if (!claimed || claimed.length !== 1) {
+      console.warn(`[WALLET-DEBIT] Order claim lost (already being paid): ${orderId}`)
+      return NextResponse.json({ error: "Order already paid" }, { status: 409 })
+    }
+
+    const releaseClaim = async () => {
+      const { error: releaseError } = await supabase
+        .from("shop_orders")
+        .update({ payment_status: priorPaymentStatus, updated_at: new Date().toISOString() })
+        .eq("id", orderId)
+        .eq("payment_status", "completed")
+      if (releaseError) console.error(`[WALLET-DEBIT] Failed to release claim on order ${orderId}:`, releaseError)
+    }
+
     // Atomic, race-safe deduction. deduct_wallet performs a single guarded
     // UPDATE (balance >= amount) and returns NO rows when the balance is
     // insufficient — so N concurrent debits can't each pass a stale-read check
@@ -99,6 +160,7 @@ export async function POST(request: NextRequest) {
 
     if (deductError) {
       console.error("[WALLET-DEBIT] Deduct RPC error:", deductError)
+      await releaseClaim()
       return NextResponse.json({ error: "Failed to update wallet" }, { status: 400 })
     }
 
@@ -106,12 +168,12 @@ export async function POST(request: NextRequest) {
     if (!deductRow) {
       // No row = insufficient balance (atomic check failed) or no wallet.
       console.warn("[WALLET-DEBIT] Insufficient balance (atomic)")
+      await releaseClaim()
       return NextResponse.json({ error: "Insufficient balance", required: amount }, { status: 400 })
     }
 
     const currentBalance = Number(deductRow.old_balance)
     const newBalance = Number(deductRow.new_balance)
-    const prevTotalSpent = Number(deductRow.new_total_spent) - amount
     console.log("[WALLET-DEBIT] Deducted (atomic)")
 
     // Create debit transaction
@@ -133,6 +195,21 @@ export async function POST(request: NextRequest) {
 
     if (txError) {
       console.error("[WALLET-DEBIT] Transaction error:", txError)
+      // The wallet was already debited: give the money back (idempotent per
+      // reference) and release the order so it can be paid again.
+      const { error: refundError } = await supabase.rpc("credit_wallet_safely", {
+        p_user_id: user.id,
+        p_amount: amount,
+        p_reference_id: `refund-wallet-debit-${orderId}`,
+        p_description: "Order payment failed - refund",
+        p_source: "wallet_debit_refund",
+      })
+      if (refundError) {
+        // Do NOT release the claim: money is stuck, keep the order from being paid twice.
+        console.error(`[WALLET-DEBIT] REFUND FAILED after tx error for order ${orderId}:`, refundError)
+      } else {
+        await releaseClaim()
+      }
       return NextResponse.json(
         { error: "Failed to create transaction" },
         { status: 400 }
@@ -141,46 +218,9 @@ export async function POST(request: NextRequest) {
 
     // If this is a shop order payment via wallet, mark it as paid and handle profits
     if (orderId) {
-      console.log("[WALLET-DEBIT] Checking if order is a shop order...")
-      const { data: shopOrder, error: shopOrderError } = await supabase
-        .from("shop_orders")
-        .select("id, shop_id, profit_amount, parent_shop_id, parent_profit_amount, network, volume_gb, customer_phone, customer_email, customer_name, total_price, queue")
-        .eq("id", orderId)
-        .maybeSingle()
-
-      if (!shopOrderError && shopOrder) {
-        // CRITICAL SECURITY CHECK: Verify debit amount matches order total_price
-        const tolerance = 0.01 // Allow 1 pesewa tolerance for rounding
-        if (Math.abs(amount - shopOrder.total_price) > tolerance) {
-          console.error(`[WALLET-DEBIT] ❌ AMOUNT MISMATCH! Debit: ${amount}, Order Total: ${shopOrder.total_price}, Order ID: ${orderId}`)
-
-          // Refund the incorrectly debited amount (restore the pre-debit state
-          // captured atomically from deduct_wallet's returned old values).
-          await supabase
-            .from("wallets")
-            .update({
-              balance: currentBalance, // Restore original balance (old_balance)
-              total_spent: prevTotalSpent, // Restore original spent
-              updated_at: new Date().toISOString(),
-            })
-            .eq("user_id", user.id)
-
-          // Mark order as failed
-          await supabase
-            .from("shop_orders")
-            .update({
-              payment_status: "failed",
-              order_status: "failed",
-              updated_at: new Date().toISOString(),
-            })
-            .eq("id", orderId)
-
-          return NextResponse.json(
-            { error: "Payment amount mismatch - order cancelled" },
-            { status: 400 }
-          )
-        }
-
+      // The order was verified (exists, unpaid, amount matches) and claimed
+      // before the debit above; nothing left to re-check here.
+      if (shopOrder) {
         console.log(`[WALLET-DEBIT] ✓ Amount verified: ${amount} GHS matches order total: ${shopOrder.total_price} GHS`)
 
         console.log("[WALLET-DEBIT] Marking shop order payment as completed...")
