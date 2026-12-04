@@ -1,6 +1,6 @@
--- 0207_kuntanii_report_requests.selftest.sql
--- Self-rolling-back check of migration 0207. For a prod dry run, concatenate it after the migration with BEGIN;/COMMIT;
--- removed. Always ends by raising SELFTEST_OK 0207 (or a FAIL message), so nothing it does is kept.
+-- 0213_kuntanii_report_requests.selftest.sql
+-- Self-rolling-back check of migration 0213. For a prod dry run, concatenate it after the migration with BEGIN;/COMMIT;
+-- removed. Always ends by raising SELFTEST_OK 0213 (or a FAIL message), so nothing it does is kept.
 -- No nested BEGIN ... END blocks (the dry-run builder rejects any END; inside the self-test), and no inserts: the real
 -- shop_orders table has required columns, so everything is read from the catalog.
 DO $selftest$
@@ -32,6 +32,6 @@ BEGIN
   END IF;
   IF NOT has_table_privilege('service_role', 'public.kuntanii_report_requests', 'SELECT') THEN RAISE EXCEPTION 'FAIL service_role'; END IF;
 
-  RAISE EXCEPTION 'SELFTEST_OK 0207';
+  RAISE EXCEPTION 'SELFTEST_OK 0213';
 END
 $selftest$;

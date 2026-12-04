@@ -1,4 +1,4 @@
--- 0207_kuntanii_report_requests.sql
+-- 0213_kuntanii_report_requests.sql
 -- Kuntanii "not received" reports: a storefront buyer asks for a report on one order; the shop owner/admin later files it
 -- (-> report_id) or dismisses it. One request per order. New table only, no backfill.
 -- Service role only (RLS on, no policies, client roles revoked).
