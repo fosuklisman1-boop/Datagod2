@@ -161,6 +161,43 @@ describe("decideRequest", () => {
   it("listPendingRequests rejects an empty shopId", async () => {
     await expect(listPendingRequests({ shopId: "" }, { db: mk() })).rejects.toThrow()
   })
+  // fileForOrder runs the eligibility loader (3rd lookup on reports is the re-lookup); the
+  // Ruling 2 lookup (1st) is hidden so the request reaches fileForOrder and gets report_open.
+  function hideReportLookups(db: any, hide: (n: number) => boolean) {
+    const realFrom = db.from.bind(db)
+    let n = 0
+    db.from = (t: string) => {
+      if (t === "kuntanii_not_received_reports" && hide(n++)) {
+        const q: any = { select: () => q, eq: () => q, limit: () => q, then: (ok: any, bad: any) => Promise.resolve({ data: [], error: null }).then(ok, bad) }
+        return q
+      }
+      return realFrom(t)
+    }
+  }
+  it("report_open from the filing step -> re-lookup settles filed, never dismissed", async () => {
+    const db = mk({
+      kuntanii_report_requests: [pendingReq()],
+      kuntanii_not_received_reports: [{ id: "repO", tracking_id: "t1", dispute_status: "open", report_reference: "R" }],
+    })
+    hideReportLookups(db, (n) => n === 0)
+    const file = vi.fn()
+    const r = await decideRequest({ ...base, decision: "confirm", actor: "admin" }, { db, file, now })
+    expect(r).toEqual({ ok: true })
+    expect(file).not.toHaveBeenCalled()
+    expect(db.tables.kuntanii_report_requests[0]).toMatchObject({ status: "filed", report_id: "repO" })
+    expect(db.tables.kuntanii_report_requests[0].dismiss_reason).toBeUndefined()
+  })
+  it("report_open with no report found on re-lookup -> stays pending", async () => {
+    const db = mk({
+      kuntanii_report_requests: [pendingReq()],
+      kuntanii_not_received_reports: [{ id: "repO", tracking_id: "t1", dispute_status: "open", report_reference: "R" }],
+    })
+    // hide lookup 0 (Ruling 2) and 2 (re-lookup); the loader (1) still sees the open report
+    hideReportLookups(db, (n) => n === 0 || n === 2)
+    const r = await decideRequest({ ...base, decision: "confirm", actor: "admin" }, { db, file: vi.fn(), now })
+    expect(r).toMatchObject({ ok: false, status: 400 })
+    expect(db.tables.kuntanii_report_requests[0].status).toBe("pending")
+  })
   it("supplier failure leaves request pending", async () => {
     const db = mk({ kuntanii_report_requests: [pendingReq()] })
     const file = vi.fn().mockResolvedValue({ ok: false, status: 409, error: "busy" })
