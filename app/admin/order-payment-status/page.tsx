@@ -22,6 +22,10 @@ import { BulkActionBar } from "@/components/admin/order-queue/bulk-action-bar"
 import { ACK_MISMATCH_COPY, SendConfirmDialog } from "@/components/admin/order-queue/send-confirm-dialog"
 import { SendResults, type SendResultData } from "@/components/admin/order-queue/send-results"
 import { AutoFulfilPanel } from "@/components/admin/order-queue/auto-fulfil-panel"
+import { BuyerReportRequests, type BuyerReportRequest } from "@/components/admin/order-queue/buyer-report-requests"
+import { BulkReportSummary, ReportNotReceivedAction, type BulkReportSummaryData } from "@/components/admin/order-queue/report-not-received-action"
+import { refKey, type ReportRef } from "@/lib/kuntanii-report/eligibility"
+import { bulkDisabled, chunk, eligibleSelected, ELIGIBILITY_CHUNK, kuntaniiRefsForRows, summarizeBulk, type Verdict } from "@/lib/kuntanii-report/admin-ui"
 import type { ApprovalPreview } from "@/lib/order-queue/approval-preview"
 import { getProviderOptionsForNetwork, suppliersForNetworks, type SupplierOption } from "@/lib/order-queue/supplier-capability"
 import { buildSendBody, parseSupplierBalances, summarizeSelection, type SelectionSummary } from "@/lib/order-queue/confirm-summary"
@@ -241,6 +245,118 @@ function OrderPaymentStatusPageInner() {
   const selectionSummary = useMemo(() => summarizeSelection(selectedRows), [selectedRows])
   const sendSuppliers = useMemo(() => suppliersForNetworks(selectionSummary.networks), [selectionSummary.networks])
   const anySelected = selection.allMatching || selection.ids.size > 0
+
+  // ── Kuntanii "report not received" ──
+  const [verdicts, setVerdicts] = useState<Record<string, Verdict>>({})
+  const verdictKeysAsked = useRef(new Set<string>())
+  const [reportSummary, setReportSummary] = useState<BulkReportSummaryData | null>(null)
+  const [reporting, setReporting] = useState(false)
+  const [buyerRequests, setBuyerRequests] = useState<BuyerReportRequest[]>([])
+  const [decidingId, setDecidingId] = useState<string | null>(null)
+
+  const postKuntanii = useCallback(async (body: Record<string, unknown>) => {
+    const res = await fetch("/api/admin/kuntanii", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(await authHeaders()) },
+      body: JSON.stringify(body),
+    })
+    const data = await res.json().catch(() => ({}))
+    return { ok: res.ok, status: res.status, data }
+  }, [])
+
+  /** Ask the server which Kuntanii rows can be reported. `force` re-asks for refs already asked. */
+  const loadVerdicts = useCallback(async (refs: ReportRef[], force = false) => {
+    const todo = refs.filter((r) => force || !verdictKeysAsked.current.has(refKey(r)))
+    if (todo.length === 0) return
+    todo.forEach((r) => verdictKeysAsked.current.add(refKey(r)))
+    for (const group of chunk(todo, ELIGIBILITY_CHUNK)) {
+      try {
+        const r = await postKuntanii({ action: "report-eligibility", refs: group })
+        if (r.ok && r.data?.verdicts) setVerdicts((prev) => ({ ...prev, ...r.data.verdicts }))
+        else group.forEach((x) => verdictKeysAsked.current.delete(refKey(x)))
+      } catch {
+        group.forEach((x) => verdictKeysAsked.current.delete(refKey(x)))
+      }
+    }
+  }, [postKuntanii])
+
+  useEffect(() => {
+    if (!isAdmin || adminLoading) return
+    void loadVerdicts(kuntaniiRefsForRows([...rows, ...(allMatchingRows ?? [])]))
+  }, [rows, allMatchingRows, isAdmin, adminLoading, loadVerdicts])
+
+  const loadBuyerRequests = useCallback(async () => {
+    try {
+      const r = await postKuntanii({ action: "report-requests" })
+      if (r.ok && Array.isArray(r.data?.requests)) setBuyerRequests(r.data.requests)
+    } catch {
+      /* the panel simply stays hidden */
+    }
+  }, [postKuntanii])
+
+  useEffect(() => {
+    if (isAdmin && !adminLoading) void loadBuyerRequests()
+  }, [isAdmin, adminLoading, loadBuyerRequests])
+
+  const reportOne = async (order: QueueRow) => {
+    const ref = kuntaniiRefsForRows([order])[0]
+    if (!ref) return
+    try {
+      const r = await postKuntanii({ action: "report-order", ref })
+      if (r.ok && r.data?.ok) {
+        toast.success(`Report filed: ${r.data.reportReference}`)
+        if (r.data.warning) toast.warning(r.data.warning)
+      } else {
+        toast.error(r.data?.error || "Could not file the report")
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not file the report")
+    }
+    await loadVerdicts([ref], true)
+  }
+
+  const reportRefs = useMemo(() => eligibleSelected(selectedRows, verdicts), [selectedRows, verdicts])
+
+  const reportSelected = async () => {
+    if (bulkDisabled(reportRefs.length)) return
+    setReporting(true)
+    try {
+      const r = await postKuntanii({ action: "report-orders", refs: reportRefs })
+      if (!r.ok || !Array.isArray(r.data?.results)) {
+        toast.error(r.data?.error || "Could not file the reports")
+      } else {
+        const summary = summarizeBulk(r.data.results)
+        setReportSummary(summary)
+        if (summary.failed.length === 0) toast.success(`${summary.filed} reports filed`)
+        else toast.warning(`${summary.filed} filed, ${summary.failed.length} not filed`)
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not file the reports")
+    } finally {
+      setReporting(false)
+    }
+    await loadVerdicts(reportRefs, true)
+  }
+
+  const decideBuyerRequest = async (id: string, decision: "confirm" | "dismiss") => {
+    setDecidingId(id)
+    try {
+      const r = await postKuntanii({ action: "decide-request", requestId: id, decision })
+      if (r.ok) {
+        toast.success(decision === "confirm" ? `Report filed${r.data.reportReference ? `: ${r.data.reportReference}` : ""}` : "Request dismissed")
+      } else {
+        // A 400 on confirm can mean it was settled as dismissed (no longer eligible): show why and refresh.
+        toast.error(r.data?.error || "Could not update the request")
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Could not update the request")
+    } finally {
+      setDecidingId(null)
+    }
+    await loadBuyerRequests()
+    const shopRow = buyerRequests.find((b) => b.id === id)
+    if (shopRow) await loadVerdicts([{ orderType: "shop", orderId: shopRow.shopOrderId }], true)
+  }
 
   // Supplier balances for the Send menu: fetched once, the first time anything is selected (the route calls every supplier).
   useEffect(() => {
@@ -860,6 +976,12 @@ function OrderPaymentStatusPageInner() {
 
   const renderRowActions = (order: QueueRow) => (
     <div className="flex min-w-[8.5rem] flex-col gap-2">
+      {order.type && verdicts[`${order.type}:${order.id}`]?.eligible === true && (
+        <ReportNotReceivedAction
+          orderLabel={`the order for ${order.phoneNumber ?? "this number"}`}
+          onReport={() => reportOne(order)}
+        />
+      )}
       <select
         className="px-2 py-1 text-xs border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50 border-white/60 dark:border-white/5 clay-inset"
         onChange={(e) => handleStatusUpdate(order.id, order.type || "", e.target.value)}
@@ -966,6 +1088,10 @@ function OrderPaymentStatusPageInner() {
         <AutoFulfilPanel />
 
         {sendResult && <SendResults result={sendResult} onDismiss={() => setSendResult(null)} />}
+
+        {reportSummary && <BulkReportSummary summary={reportSummary} onDismiss={() => setReportSummary(null)} />}
+
+        <BuyerReportRequests requests={buyerRequests} busyId={decidingId} onDecide={decideBuyerRequest} />
 
         {/* Fulfillment queue progress */}
         {batchProgress && (
@@ -1139,6 +1265,9 @@ function OrderPaymentStatusPageInner() {
           onChangeStatus={handleBarStatusChange}
           onExport={handleExportSelected}
           onClear={() => dispatchSelection({ type: "clear" })}
+          reportCount={reportRefs.length}
+          reporting={reporting}
+          onReport={reportSelected}
         />
       </div>
 
