@@ -284,6 +284,21 @@ describe("POST /api/wallet/debit verifies the order before moving money", () => 
     expect(msg).not.toContain("0240000000")
   })
 
+  it("a post-payment step throwing after 'completed' still answers success and only low-key alerts", async () => {
+    h.db.shop_orders = [baseOrder({ profit_amount: 2 })]
+    h.insertThrow = "shop_profits"
+    const res = await post({ amount: 10, orderId: ORDER_ID })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toMatchObject({ success: true, newBalance: 90, amount: 10, reference: ORDER_ID })
+    expect(h.db.shop_orders[0].payment_status).toBe("completed")
+    expect(h.rpcCalls.find((c) => c.fn === "credit_wallet_safely")).toBeUndefined()
+    expect(notifyAdmins).toHaveBeenCalledTimes(1)
+    const msg = String(notifyAdmins.mock.calls[0][0])
+    expect(msg).toContain("post-payment step failed; order is paid")
+    expect(msg).toContain(ORDER_ID)
+    expect(msg).not.toContain("0240000000")
+  })
+
   it("an exception before the debit releases the claim", async () => {
     h.rpcImpl = () => {
       throw new Error("rpc threw")

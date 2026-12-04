@@ -168,6 +168,8 @@ export async function POST(request: NextRequest) {
     // From here on any exception must be handled explicitly: before the debit
     // the claim is released, after it admins are alerted (never refund blindly).
     let debited = false
+    let newBalance = 0
+    let orderPaid = false // true once payment_status is 'completed': later steps are best-effort extras
     const alertStuckPayment = async (why: string) => {
       try {
         await notifyAdmins(
@@ -205,7 +207,7 @@ export async function POST(request: NextRequest) {
 
     debited = true
     const currentBalance = Number(deductRow.old_balance)
-    const newBalance = Number(deductRow.new_balance)
+    newBalance = Number(deductRow.new_balance)
     console.log("[WALLET-DEBIT] Deducted (atomic)")
 
     // Create debit transaction
@@ -279,6 +281,7 @@ export async function POST(request: NextRequest) {
           await alertStuckPayment("taken but order not marked paid")
           return postDebitFailure()
         } else {
+          orderPaid = true
           console.log("[WALLET-DEBIT] ✓ Shop order payment status updated to completed")
 
           // Push shop owner — wallet payment confirmed
@@ -669,6 +672,22 @@ export async function POST(request: NextRequest) {
       reference: orderId,
     })
     } catch (innerError) {
+      if (orderPaid) {
+        // The order is already paid and marked completed; only a follow-up step
+        // (push, tracking, fulfilment trigger, profit rows) threw. Do not tell the
+        // buyer it failed and do not alarm admins into a manual refund.
+        console.error(`[WALLET-DEBIT] Post-payment step threw for paid order ${orderId}:`, innerError)
+        try {
+          await notifyAdmins(
+            `Order ${orderId}: post-payment step failed; order is paid. Check profit/fulfilment records.`,
+            "wallet_debit_post_payment",
+            orderId,
+          )
+        } catch (alertError) {
+          console.error("[WALLET-DEBIT] Admin alert failed:", alertError)
+        }
+        return NextResponse.json({ success: true, newBalance, amount, reference: orderId })
+      }
       if (debited) {
         // Money is taken and the order is left 'processing' (or already paid):
         // alert, keep the claim, never refund blindly.

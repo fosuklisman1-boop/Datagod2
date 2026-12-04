@@ -265,16 +265,28 @@ BEGIN
         END IF;
 
       ELSIF r.source = 'wallet_debit_refund' THEN
-        -- refund-wallet-debit-<shop order id>-<attempt uuid>, written by /api/wallet/debit when the ledger row failed after the wallet was
-        -- debited: valid only against that user's own wallet_debit row for the order (reference_id = order id), at most that debit.
+        -- refund-wallet-debit-<shop order id>-<attempt uuid>, written by /api/wallet/debit ONLY when the wallet_debit ledger row failed after
+        -- the wallet was debited, so an honest refund has NO wallet_debit row (never a fail, opens no case): the proof is that the credited
+        -- user owns the order's paying shop (shop_orders.shop_id, the shop the sub-agent buys stock for) and the refund is at most the
+        -- order total. A wallet_debit row that does exist for the order means the refund does not belong: unknown.
         -- H3 does not apply: the refunded order was never completed.
         v_uid := substring(r.reference_id from '^refund-wallet-debit-(' || v_re || ')-' || v_re || '$');
         IF v_uid IS NULL THEN
           v_c := public.fraud_guard_v('fail', 'unrecognised reference');
-        ELSIF NOT EXISTS (SELECT 1 FROM public.transactions d
-                           WHERE d.user_id = r.user_id AND d.type = 'debit' AND d.source = 'wallet_debit' AND d.reference_id = v_uid
-                             AND d.amount + 0.01 >= r.amount) THEN
-          v_c := public.fraud_guard_v('fail', 'no matching debit', jsonb_build_object('amount', r.amount));
+        ELSE
+          SELECT o.shop_id, o.total_price INTO x FROM public.shop_orders o WHERE o.id = v_uid::uuid;
+          IF NOT FOUND THEN
+            v_c := public.fraud_guard_v('fail', 'no order');
+          ELSIF NOT EXISTS (SELECT 1 FROM public.user_shops s WHERE s.id = x.shop_id AND s.user_id = r.user_id) THEN
+            v_c := public.fraud_guard_v('fail', 'refund to a non-owner', jsonb_build_object('amount', r.amount));
+          ELSIF r.amount > coalesce(x.total_price, 0) + 0.01 THEN
+            v_c := public.fraud_guard_v('fail', 'refund exceeds order', jsonb_build_object('amount', r.amount, 'total', x.total_price));
+          ELSIF EXISTS (SELECT 1 FROM public.transactions d
+                         WHERE d.user_id = r.user_id AND d.type = 'debit' AND d.source = 'wallet_debit' AND d.reference_id = v_uid) THEN
+            v_c := public.fraud_guard_v('unknown', 'refund despite debit row', jsonb_build_object('amount', r.amount));
+          ELSE
+            v_c := public.fraud_guard_v('unknown', 'refund after failed debit record', jsonb_build_object('amount', r.amount));
+          END IF;
         END IF;
 
       ELSE

@@ -79,7 +79,7 @@ const STUBS = `
   CREATE TABLE public.wallet_payments(id uuid DEFAULT gen_random_uuid(), user_id uuid, reference text, order_id uuid, order_type text, status text,
     amount numeric, fee numeric, amount_received numeric);
   CREATE TABLE public.order_refunds(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), order_table text, order_id uuid, status text, amount numeric, wallet_user_id uuid);
-  CREATE TABLE public.shop_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), order_status text, shop_id uuid, parent_shop_id uuid, profit_amount numeric, parent_profit_amount numeric);
+  CREATE TABLE public.shop_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), order_status text, shop_id uuid, parent_shop_id uuid, profit_amount numeric, parent_profit_amount numeric, total_price numeric);
   CREATE TABLE public.ussd_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), order_status text);
   CREATE TABLE public.ussd_shop_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), order_status text);
   CREATE TABLE public.orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), status text); -- 0207 also adds orders.batch_reference
@@ -315,24 +315,33 @@ describe.skipIf(!PGliteCtor)("0210 in PGlite", () => {
     expect(e.map((x: any) => `${x.subject_id}:${x.reason}`).sort()).toEqual([`${orphan}:no matching clawback`, `${issued}:units were issued`].sort())
   }, 60_000)
 
-  it("C2: wallet_debit_refund needs the user's own wallet_debit for that order and must not exceed it", async () => {
+  it("C2: wallet_debit_refund is unknown (no case) for the payer shop owner's honest refund; fail otherwise", async () => {
     const db = await fresh()
     const att = (n: number) => id(300 + n) // per-attempt uuid
-    await db.exec(`INSERT INTO public.transactions(user_id, type, source, reference_id, amount) VALUES
-      ('${U}', 'debit', 'wallet_debit', '${id(81)}', 10),
-      ('${V}', 'debit', 'wallet_debit', '${id(83)}', 10)`)
-    const ok = await credit(db, { source: "wallet_debit_refund", ref: `refund-wallet-debit-${id(81)}-${att(1)}`, amount: 10, minsAgo: 60 })
-    const okTol = await credit(db, { source: "wallet_debit_refund", ref: `refund-wallet-debit-${id(81)}-${att(2)}`, amount: 10.005, minsAgo: 59 })
-    const noDebit = await credit(db, { source: "wallet_debit_refund", ref: `refund-wallet-debit-${id(82)}-${att(3)}`, amount: 10, minsAgo: 58 })
-    const other = await credit(db, { source: "wallet_debit_refund", ref: `refund-wallet-debit-${id(83)}-${att(4)}`, amount: 10, minsAgo: 57 })
-    const over = await credit(db, { source: "wallet_debit_refund", ref: `refund-wallet-debit-${id(81)}-${att(5)}`, amount: 50, minsAgo: 56 })
-    expect(await credits(db)).toMatchObject({ evaluated: 5, fails: 3 })
+    const shopU = id(71), shopV = id(72)
+    await db.exec(`INSERT INTO public.user_shops(id, user_id) VALUES ('${shopU}', '${U}'), ('${shopV}', '${V}');
+      INSERT INTO public.shop_orders(id, order_status, shop_id, total_price) VALUES
+        ('${id(81)}', 'pending', '${shopU}', 10), ('${id(82)}', 'pending', '${shopU}', 10), ('${id(83)}', 'pending', '${shopV}', 10);
+      INSERT INTO public.transactions(user_id, type, source, reference_id, amount) VALUES ('${U}', 'debit', 'wallet_debit', '${id(82)}', 10)`)
+    const ref = (o: number, n: number) => `refund-wallet-debit-${id(o)}-${att(n)}`
+    const ok = await credit(db, { source: "wallet_debit_refund", ref: ref(81, 1), amount: 10, minsAgo: 60 })
+    const okTol = await credit(db, { source: "wallet_debit_refund", ref: ref(81, 2), amount: 10.005, minsAgo: 59 })
+    const wrongUser = await credit(db, { source: "wallet_debit_refund", ref: ref(83, 3), amount: 10, minsAgo: 58 })
+    const over = await credit(db, { source: "wallet_debit_refund", ref: ref(81, 4), amount: 50, minsAgo: 57 })
+    const noOrder = await credit(db, { source: "wallet_debit_refund", ref: ref(99, 5), amount: 10, minsAgo: 56 })
+    const withDebit = await credit(db, { source: "wallet_debit_refund", ref: ref(82, 6), amount: 10, minsAgo: 55 })
+    expect(await credits(db)).toMatchObject({ evaluated: 6, fails: 3 })
     const e = await events(db)
-    expect(e.some((x: any) => x.subject_id === ok || x.subject_id === okTol)).toBe(false)
     expect(e.every((x: any) => x.rule === "C2")).toBe(true)
-    expect(e.map((x: any) => `${x.subject_id}:${x.reason}`).sort()).toEqual(
-      [`${noDebit}:no matching debit`, `${other}:no matching debit`, `${over}:no matching debit`].sort(),
-    )
+    const by = Object.fromEntries(e.map((x: any) => [x.subject_id, `${x.verdict}:${x.reason}`]))
+    expect(by[ok]).toBe("unknown:refund after failed debit record")
+    expect(by[okTol]).toBe("unknown:refund after failed debit record")
+    expect(by[wrongUser]).toBe("fail:refund to a non-owner")
+    expect(by[over]).toBe("fail:refund exceeds order")
+    expect(by[noOrder]).toBe("fail:no order")
+    expect(by[withDebit]).toBe("unknown:refund despite debit row")
+    expect(await caseStatus(db, ok)).toBeUndefined()
+    expect(await caseStatus(db, withDebit)).toBeUndefined()
   }, 60_000)
 
   // ---------------- C3-C7 ----------------
