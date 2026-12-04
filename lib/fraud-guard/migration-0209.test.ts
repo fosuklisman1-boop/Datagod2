@@ -67,17 +67,17 @@ const STUBS = `
   CREATE TABLE public.payment_attempts(id uuid DEFAULT gen_random_uuid(), reference text, order_id uuid, status text, payment_type text);
   CREATE TABLE public.hubtel_transactions(order_table text, order_id uuid, paid_at timestamptz, amount_paid numeric);
   CREATE TABLE public.hubtel_wallet_payments(order_table text, order_id uuid, user_id uuid, state text DEFAULT 'debited');
-  CREATE TABLE public.hubtel_payments(reference text PRIMARY KEY, status text);
+  CREATE TABLE public.hubtel_payments(reference text PRIMARY KEY, internal_reference text, status text);
   CREATE TABLE public.user_shops(id uuid PRIMARY KEY, user_id uuid);
   CREATE TABLE public.leaderboard_deliveries(user_id uuid, prize_type text, order_table text, order_id text);
   CREATE TABLE public.orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid()); -- only so 0207 can add orders.batch_reference
   CREATE TABLE public.subscription_plans(id uuid PRIMARY KEY, price numeric(10,2) NOT NULL);
-  CREATE TABLE public.airtime_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, total_paid numeric, status text, created_at timestamptz);
+  CREATE TABLE public.airtime_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, total_paid numeric, status text, payment_status text, transaction_id text, created_at timestamptz);
   CREATE TABLE public.hubtel_bill_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, reference_code text, payment_reference text,
     amount numeric, paid_amount numeric, cashback_amount numeric, status text, payment_status text, created_at timestamptz);
-  CREATE TABLE public.results_checker_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, total_paid numeric, status text, created_at timestamptz);
+  CREATE TABLE public.results_checker_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, total_paid numeric, status text, payment_status text, channel text, created_at timestamptz);
   CREATE TABLE public.afa_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, transaction_code text, amount numeric, status text, created_at timestamptz);
-  CREATE TABLE public.ussd_afa_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), amount numeric, paystack_reference text, order_status text, payment_status text, created_at timestamptz);
+  CREATE TABLE public.ussd_afa_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), shop_id uuid, amount numeric, paystack_reference text, order_status text, payment_status text, created_at timestamptz);
   CREATE TABLE public.ussd_shop_token_purchases(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), shop_code_id uuid, shop_id uuid, amount_paid numeric,
     payment_method text, paystack_reference text, payment_status text, created_at timestamptz);
   CREATE TABLE public.user_subscriptions(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, plan_id uuid, amount_paid numeric, payment_reference text, status text, created_at timestamptz);
@@ -267,6 +267,74 @@ describe.skipIf(!PGliteCtor)("0209 in PGlite", () => {
       INSERT INTO public.hubtel_transactions(order_table, order_id, paid_at, amount_paid) VALUES ('ussd_afa_orders', '${id(83)}', now(), 30.0);`)
     expect(await ev(db, "ussd_afa_orders")).toMatchObject({ evaluated: 4, fails: 1 })
     expect((await events(db)).map((x: any) => x.subject_id)).toEqual([id(82)])
+  }, 60_000)
+
+  it("ussd_afa_orders: a Paystack-paid order (paystack_reference set, payment completed, no payment_attempts row) leaves no event", async () => {
+    const db = await fresh()
+    await db.exec(`
+      INSERT INTO public.ussd_afa_orders(id, amount, paystack_reference, order_status, payment_status, created_at)
+        VALUES ('${id(151)}', 30.0, '${id(151)}', 'completed', 'completed', '${iso(60)}');`)
+    expect(await ev(db, "ussd_afa_orders")).toMatchObject({ evaluated: 1, fails: 0 })
+    expect(await events(db)).toHaveLength(0)
+  }, 60_000)
+
+  it("ussd_afa_orders: a Hubtel-paid storefront order (hubtel_payments.internal_reference = id) leaves no event; unpaid still fails", async () => {
+    const db = await fresh()
+    await db.exec(`
+      INSERT INTO public.user_shops(id, user_id) VALUES ('${SHOP}', '${U}');
+      INSERT INTO public.ussd_afa_orders(id, shop_id, amount, order_status, payment_status, created_at) VALUES
+        ('${id(152)}', '${SHOP}', 30.0, 'completed', 'completed', '${iso(60)}'), ('${id(153)}', '${SHOP}', 30.0, 'completed', 'completed', '${iso(59)}');
+      INSERT INTO public.hubtel_payments(reference, internal_reference, status) VALUES ('0123456789abcdef0123456789abcdef', '${id(152)}', 'paid');`)
+    expect(await ev(db, "ussd_afa_orders")).toMatchObject({ evaluated: 2, fails: 1 })
+    const e = await events(db)
+    expect(e).toHaveLength(1)
+    expect(e[0]).toMatchObject({ rule: "H1", subject_id: id(153), verdict: "fail" })
+    expect((await db.query("select user_id from public.fraud_guard_events")).rows[0].user_id).toBe(U)
+  }, 60_000)
+
+  it("ussd_afa_orders: a suspended shop owner fails H4 on a paid storefront order", async () => {
+    const db = await fresh()
+    await db.exec(`
+      UPDATE public.users SET is_suspended = true WHERE id = '${U}';
+      INSERT INTO public.user_shops(id, user_id) VALUES ('${SHOP}', '${U}');
+      INSERT INTO public.ussd_afa_orders(id, shop_id, amount, paystack_reference, order_status, payment_status, created_at)
+        VALUES ('${id(154)}', '${SHOP}', 30.0, '${id(154)}', 'completed', 'completed', '${iso(60)}');`)
+    await ev(db, "ussd_afa_orders")
+    const e = await events(db)
+    expect(e).toHaveLength(1)
+    expect(e[0]).toMatchObject({ rule: "H4", verdict: "fail" })
+  }, 60_000)
+
+  it("airtime: a WhatsApp-shop MoMo order with transaction_id set and payment completed (no payment_attempts) leaves no event", async () => {
+    const db = await fresh()
+    await db.exec(`
+      INSERT INTO public.airtime_orders(id, user_id, total_paid, status, payment_status, transaction_id, created_at) VALUES
+        ('${id(161)}', NULL, 5.0, 'completed', 'completed', 'PSK-TX-1', '${iso(60)}'),
+        ('${id(162)}', NULL, 5.0, 'completed', 'completed', NULL, '${iso(59)}');`)
+    await ev(db, "airtime_orders")
+    expect((await events(db)).map((x: any) => x.subject_id)).toEqual([id(162)])
+  }, 60_000)
+
+  it("results checker: a WhatsApp-shop order with no trace is 'unknown' (no durable gateway trace), not a fail, and opens no case", async () => {
+    const db = await fresh()
+    await db.exec(`
+      INSERT INTO public.results_checker_orders(id, user_id, total_paid, status, payment_status, channel, created_at) VALUES
+        ('${id(171)}', NULL, 12.0, 'completed', 'completed', 'whatsapp_shop', '${iso(60)}'),
+        ('${id(172)}', NULL, 12.0, 'completed', 'completed', NULL, '${iso(59)}');`)
+    expect(await ev(db, "results_checker_orders")).toMatchObject({ evaluated: 2, fails: 1 })
+    const e = await events(db)
+    expect(e.find((x: any) => x.subject_id === id(171))).toMatchObject({ rule: "H1", verdict: "unknown", reason: "no durable gateway trace" })
+    expect(e.find((x: any) => x.subject_id === id(172))).toMatchObject({ rule: "H1", verdict: "fail", reason: "no payment found" })
+    expect(await caseStatus(db, id(171))).toBeUndefined()
+  }, 60_000)
+
+  it("token purchase: a zero-amount completed wallet activation is exempt 'free', not a fail", async () => {
+    const db = await fresh()
+    await db.exec(`
+      INSERT INTO public.ussd_shop_token_purchases(id, shop_code_id, shop_id, amount_paid, payment_method, payment_status, created_at)
+        VALUES ('${id(181)}', '${id(930)}', '${SHOP}', 0, 'wallet', 'completed', '${iso(60)}');`)
+    expect(await ev(db, "ussd_shop_token_purchases")).toMatchObject({ evaluated: 1, fails: 0, exempt: 1 })
+    expect((await events(db))[0]).toMatchObject({ rule: "H1", verdict: "exempt", reason: "free" })
   }, 60_000)
 
   it("token purchase: manual is exempt 'admin grant', free is exempt 'free'", async () => {

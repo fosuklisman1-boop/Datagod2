@@ -35,7 +35,7 @@ DECLARE
 BEGIN
   IF p_after_ts IS NOT NULL AND p_after_ts >= v_from_ts THEN v_from_ts := p_after_ts; v_from_id := coalesce(p_after_id, ''); END IF;
   FOR r IN
-    SELECT x.id, x.user_id, x.total_paid, x.status, public.lb_ts(x.created_at) AS ts
+    SELECT x.id, x.user_id, x.total_paid, x.status, x.payment_status, x.transaction_id, public.lb_ts(x.created_at) AS ts
       FROM public.airtime_orders x
      WHERE public.lb_ts(x.created_at) >= v_from_ts
        AND public.lb_ts(x.created_at) <  now() - interval '10 minutes'
@@ -79,6 +79,11 @@ BEGIN
         IF NOT v_paid THEN
           v_paid := EXISTS (SELECT 1 FROM public.hubtel_transactions h
                              WHERE h.order_table = 'airtime_orders' AND h.order_id = r.id AND (h.paid_at IS NOT NULL OR coalesce(h.amount_paid, 0) > 0));
+        END IF;
+        -- WhatsApp-shop / hosted Paystack MoMo: charged with reference = order id and no payment_attempts row; markAirtimeOrderPaid
+        -- flips payment_status to completed and stamps the gateway transaction id (lib/airtime-service.ts:199-203)
+        IF NOT v_paid THEN
+          v_paid := r.payment_status = 'completed' AND r.transaction_id IS NOT NULL;
         END IF;
         IF NOT v_paid THEN
           v_h1 := public.fraud_guard_v('fail', 'no payment found', jsonb_build_object('price', r.total_paid));
@@ -183,7 +188,7 @@ DECLARE
 BEGIN
   IF p_after_ts IS NOT NULL AND p_after_ts >= v_from_ts THEN v_from_ts := p_after_ts; v_from_id := coalesce(p_after_id, ''); END IF;
   FOR r IN
-    SELECT x.id, x.user_id, x.total_paid, x.status, public.lb_ts(x.created_at) AS ts
+    SELECT x.id, x.user_id, x.total_paid, x.status, x.payment_status, x.channel, public.lb_ts(x.created_at) AS ts
       FROM public.results_checker_orders x
      WHERE public.lb_ts(x.created_at) >= v_from_ts
        AND public.lb_ts(x.created_at) <  now() - interval '10 minutes'
@@ -227,7 +232,13 @@ BEGIN
                              WHERE h.order_table = 'results_checker_orders' AND h.order_id = r.id AND (h.paid_at IS NOT NULL OR coalesce(h.amount_paid, 0) > 0));
         END IF;
         IF NOT v_paid THEN
-          v_h1 := public.fraud_guard_v('fail', 'no payment found', jsonb_build_object('price', r.total_paid));
+          IF r.channel LIKE 'whatsapp%' AND r.payment_status = 'completed' THEN
+            -- WhatsApp-shop MoMo charges use reference = order id and leave no payment_attempts row, and this table has no gateway-id
+            -- column, so there is no durable trace to check: unknown, never fail
+            v_h1 := public.fraud_guard_v('unknown', 'no durable gateway trace', jsonb_build_object('price', r.total_paid));
+          ELSE
+            v_h1 := public.fraud_guard_v('fail', 'no payment found', jsonb_build_object('price', r.total_paid));
+          END IF;
         END IF;
         -- H2 is not evaluated for results checkers in R1
       END IF;
@@ -304,12 +315,12 @@ DECLARE
   v_from_id text := '';
   v_n int := 0; v_f int := 0; v_e int := 0;
   v_ts timestamptz; v_id text;
-  v_paid boolean; v_res jsonb;
-  v_h1 jsonb; v_h2 jsonb; v_h5 jsonb;
+  v_paid boolean; v_owner uuid; v_res jsonb;
+  v_h1 jsonb; v_h2 jsonb; v_h4 jsonb; v_h5 jsonb;
 BEGIN
   IF p_after_ts IS NOT NULL AND p_after_ts >= v_from_ts THEN v_from_ts := p_after_ts; v_from_id := coalesce(p_after_id, ''); END IF;
   FOR r IN
-    SELECT x.id, x.amount, x.paystack_reference, x.order_status, x.payment_status, public.lb_ts(x.created_at) AS ts
+    SELECT x.id, x.shop_id, x.amount, x.paystack_reference, x.order_status, x.payment_status, public.lb_ts(x.created_at) AS ts
       FROM public.ussd_afa_orders x
      WHERE public.lb_ts(x.created_at) >= v_from_ts
        AND public.lb_ts(x.created_at) <  now() - interval '10 minutes'
@@ -318,15 +329,30 @@ BEGIN
      LIMIT v_limit
   LOOP
     v_n := v_n + 1; v_ts := r.ts; v_id := r.id::text;
-    v_h1 := NULL; v_h2 := NULL; v_h5 := NULL;
+    v_h1 := NULL; v_h2 := NULL; v_h4 := NULL; v_h5 := NULL; v_owner := NULL;
 
     IF NOT (r.payment_status = 'completed' AND r.order_status IN ('processing', 'completed')) THEN
       NULL;
     ELSIF coalesce(r.amount, 0) <= 0 THEN
       v_h5 := public.fraud_guard_v('fail', 'zero price', jsonb_build_object('price', r.amount));
     ELSE
-      -- H1: gateway only (Paystack attempt or Hubtel payment), one probe each
-      v_paid := EXISTS (SELECT 1 FROM public.payment_attempts a WHERE a.reference = r.id::text AND a.status = 'completed');
+      -- storefront orders carry the shop; its owner is the event's user and H4 applies to them
+      IF r.shop_id IS NOT NULL THEN
+        SELECT us.user_id INTO v_owner FROM public.user_shops us WHERE us.id = r.shop_id;
+        IF v_owner IS NOT NULL AND EXISTS (SELECT 1 FROM public.users u WHERE u.id = v_owner AND u.is_suspended IS TRUE) THEN
+          v_h4 := public.fraud_guard_v('fail', 'suspended buyer');
+        END IF;
+      END IF;
+
+      -- H1: gateway only, one probe each. The Paystack charge uses reference = order id and no AFA writer inserts payment_attempts;
+      -- the webhook (charge-events.ts:484-506) flips payment_status to completed and stamps paystack_reference, which is the evidence.
+      v_paid := r.payment_status = 'completed' AND r.paystack_reference IS NOT NULL;
+      IF NOT v_paid THEN
+        v_paid := EXISTS (SELECT 1 FROM public.hubtel_payments h WHERE h.internal_reference = r.id::text AND h.status = 'paid');
+      END IF;
+      IF NOT v_paid THEN
+        v_paid := EXISTS (SELECT 1 FROM public.payment_attempts a WHERE a.reference = r.id::text AND a.status = 'completed');
+      END IF;
       IF NOT v_paid AND r.paystack_reference IS NOT NULL THEN
         v_paid := EXISTS (SELECT 1 FROM public.payment_attempts a WHERE a.reference = r.paystack_reference AND a.status = 'completed');
       END IF;
@@ -340,7 +366,7 @@ BEGIN
       -- H2 is not evaluated for USSD AFA in R1
     END IF;
 
-    v_res := public.fraud_guard_settle('ussd_afa_orders', v_id, NULL, v_h1, v_h2, NULL, v_h5);
+    v_res := public.fraud_guard_settle('ussd_afa_orders', v_id, v_owner, v_h1, v_h2, v_h4, v_h5);
     v_f := v_f + (v_res ->> 'fails')::int; v_e := v_e + (v_res ->> 'exempt')::int;
   END LOOP;
   RETURN jsonb_build_object('evaluated', v_n, 'fails', v_f, 'exempt', v_e, 'next_ts', v_ts, 'next_id', v_id, 'done', v_n < v_limit);
@@ -382,7 +408,8 @@ BEGIN
     ELSIF r.payment_method = 'free' THEN
       v_h1 := public.fraud_guard_v('exempt', 'free');
     ELSIF coalesce(r.amount_paid, 0) <= 0 THEN
-      v_h5 := public.fraud_guard_v('fail', 'zero price', jsonb_build_object('price', r.amount_paid));
+      -- a completed zero-amount activation is a free one (the activation fee defaults to 0); H1/H5 do not apply to token purchases
+      v_h1 := public.fraud_guard_v('exempt', 'free');
     ELSE
       -- H1: the owner's wallet debit (reference is the shop code id), or a completed gateway payment (one probe each)
       SELECT us.user_id INTO v_owner FROM public.user_shops us WHERE us.id = r.shop_id;
