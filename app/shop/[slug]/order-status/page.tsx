@@ -12,8 +12,15 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Search, AlertCircle, CheckCircle, Clock, XCircle, Package, Loader2, Store, CreditCard } from "lucide-react"
 import { shopService } from "@/lib/shop-service"
 import { toast } from "sonner"
+import {
+  buyerReportState,
+  outcomeFromResponse,
+  REPORT_COPY,
+  type BuyerReportLocalState,
+} from "@/lib/kuntanii-report/buyer-ui"
 
 interface ShopOrder {
+  can_report?: boolean
   id: string
   type: "data" | "airtime"
   network: string
@@ -40,6 +47,8 @@ export default function OrderStatusPage() {
   const [error, setError] = useState<string | null>(null)
   const [referenceInputs, setReferenceInputs] = useState<Record<string, string>>({})
   const [verifyingOrder, setVerifyingOrder] = useState<string | null>(null)
+  const [reportStates, setReportStates] = useState<Record<string, BuyerReportLocalState>>({})
+  const [searchedPhone, setSearchedPhone] = useState("")
 
   useEffect(() => {
     loadShopData()
@@ -127,6 +136,8 @@ export default function OrderStatusPage() {
         new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
       )
       setOrders(sortedOrders)
+      setSearchedPhone(normalizedPhone)
+      setReportStates({})
       setSearched(true)
 
       if (data.count === 0) {
@@ -245,6 +256,30 @@ export default function OrderStatusPage() {
     }
   }
 
+
+  const requestReport = async (order: ShopOrder) => {
+    setReportStates(prev => ({ ...prev, [order.id]: "busy" }))
+    let next: BuyerReportLocalState = "idle"
+    try {
+      const response = await fetch("/api/shop/orders/report-request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shopSlug, phone: searchedPhone, orderId: order.id }),
+      })
+      const body = await response.json().catch(() => null)
+      const outcome = outcomeFromResponse(response.status, body)
+      if (outcome.kind === "reported") {
+        next = "reported"
+      } else {
+        toast.error(outcome.message)
+      }
+    } catch (err) {
+      console.error("Error requesting report:", err)
+      toast.error(REPORT_COPY.genericError)
+    } finally {
+      setReportStates(prev => ({ ...prev, [order.id]: next }))
+    }
+  }
 
   if (loading) {
     return (
@@ -414,6 +449,39 @@ export default function OrderStatusPage() {
                           <p className="text-sm text-foreground">{new Date(order.updated_at).toLocaleString()}</p>
                         </div>
                       </div>
+
+                      {/* Buyer report request (shop owner confirms later) */}
+                      {(() => {
+                        const reportState = buyerReportState(order, reportStates[order.id])
+                        if (reportState === "hidden") return null
+                        return (
+                          <div className="pt-3 border-t border-border flex flex-col sm:flex-row sm:items-center sm:justify-end gap-2">
+                            {reportState === "reported" ? (
+                              <p className="flex items-center gap-2 text-sm text-success">
+                                <CheckCircle className="w-4 h-4" />
+                                {REPORT_COPY.reported}
+                              </p>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="w-full sm:w-auto"
+                                disabled={reportState === "busy"}
+                                onClick={() => requestReport(order)}
+                              >
+                                {reportState === "busy" ? (
+                                  <>
+                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                    {REPORT_COPY.busy}
+                                  </>
+                                ) : (
+                                  REPORT_COPY.button
+                                )}
+                              </Button>
+                            )}
+                          </div>
+                        )
+                      })()}
 
                       {/* Payment Verification for pending orders */}
                       {(order.payment_status === "pending" || order.payment_status === "abandoned") && (
