@@ -211,13 +211,13 @@ export default function ShopOrdersPage() {
       const body = await res.json().catch(() => null)
       if (!res.ok) {
         toast.error(reportFailureMessage(body, res.status))
-        if (body?.reason === "already_reported" || body?.reason === "report_open") {
-          setVerdicts((v) => ({ ...v, [orderId]: { eligible: false, reason: body.reason } }))
+        if (body?.reported === true) {
+          setVerdicts((v) => ({ ...v, [orderId]: { eligible: false, reported: true } }))
         }
         return
       }
       toast.success(body?.reportReference ? `Reported. Reference ${body.reportReference}` : "Reported")
-      setVerdicts((v) => ({ ...v, [orderId]: { eligible: false, reason: "report_open" } }))
+      setVerdicts((v) => ({ ...v, [orderId]: { eligible: false, reported: true } }))
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Something went wrong, please try again")
     } finally {
@@ -245,7 +245,7 @@ export default function ShopOrdersPage() {
         )
         const orderId = buyerRequests.find((r) => r.id === requestId)?.shopOrderId
         if (decision === "confirm" && orderId) {
-          setVerdicts((v) => ({ ...v, [orderId]: { eligible: false, reason: "report_open" } }))
+          setVerdicts((v) => ({ ...v, [orderId]: { eligible: false, reported: true } }))
         }
       }
       // A failed confirm can mean the request was settled; refresh the request list only.

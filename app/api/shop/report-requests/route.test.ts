@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
+const A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+const B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+const C = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+const Z = "99999999-9999-4999-8999-999999999999"
+
 const h = vi.hoisted(() => ({
   user: { id: "u1" } as { id: string } | null,
   myShop: { id: "shop-1" } as { id: string } | null,
@@ -36,7 +41,11 @@ vi.mock("@/lib/kuntanii-report/eligibility", () => ({
   refKey: (r: any) => `${r.orderType}:${r.orderId}`,
   loadReportVerdicts: async (_d: unknown, refs: any[]) => {
     h.verdictRefs = refs
-    return new Map(refs.map((r) => [`shop:${r.orderId}`, r.orderId === "a" ? { eligible: true, trackingId: "TRK-1" } : { eligible: false, reason: "too_soon", trackingId: "TRK-2", reportId: "R" }]))
+    const verdict = (id: string) =>
+      id === A ? { eligible: true, trackingId: "TRK-1" }
+      : id === C ? { eligible: false, reason: "report_open", trackingId: "TRK-3", reportId: "R2" }
+      : { eligible: false, reason: "not_kuntanii", trackingId: "TRK-2", reportId: "R" }
+    return new Map(refs.map((r) => [`shop:${r.orderId}`, verdict(r.orderId)]))
   },
 }))
 vi.mock("@/lib/kuntanii-report/requests", () => ({
@@ -52,7 +61,7 @@ const post = (body: unknown, token: string | null = "tok") =>
   POST(new Request("http://x", { method: "POST", body: JSON.stringify(body), headers: token ? { authorization: `Bearer ${token}` } : {} }) as any)
 
 beforeEach(() => {
-  Object.assign(h, { user: { id: "u1" }, myShop: { id: "shop-1" }, orders: [{ id: "a", shop_id: "shop-1" }, { id: "b", shop_id: "shop-1" }, { id: "zzz", shop_id: "other-shop" }], orderQueries: [], decide: { ok: true, reportReference: "RPT-2" }, decideCalls: [], listCalls: [], verdictRefs: [] })
+  Object.assign(h, { user: { id: "u1" }, myShop: { id: "shop-1" }, orders: [{ id: A, shop_id: "shop-1" }, { id: B, shop_id: "shop-1" }, { id: C, shop_id: "shop-1" }, { id: Z, shop_id: "other-shop" }], orderQueries: [], decide: { ok: true, reportReference: "RPT-2" }, decideCalls: [], listCalls: [], verdictRefs: [] })
 })
 
 describe("/api/shop/report-requests", () => {
@@ -65,14 +74,39 @@ describe("/api/shop/report-requests", () => {
     expect(await res.json()).toEqual({ requests: [{ id: "r1" }] })
     expect(h.listCalls).toEqual([{ shopId: "shop-1" }])
   })
-  it("eligibility only covers the owner's own orders and exposes no ids", async () => {
-    const res = await get("?eligibility=a,b,zzz") // zzz belongs to another shop
-    const body = await res.json()
-    expect(h.orderQueries).toEqual([{ eqs: [["shop_id", "shop-1"]], ids: ["a", "b", "zzz"] }])
-    expect(body.verdicts).not.toHaveProperty("zzz")
-    expect(body).toEqual({ verdicts: { a: { eligible: true }, b: { eligible: false, reason: "too_soon" } } })
-    expect(h.verdictRefs.map((r: any) => r.orderId)).toEqual(["a", "b"])
-    expect(JSON.stringify(body)).not.toContain("TRK")
+  it("eligibility only covers the owner's own orders and exposes only {eligible, reported}", async () => {
+    const res = await get(`?eligibility=${A},${B},${C},${Z}`) // Z belongs to another shop
+    const text = await res.text()
+    const body = JSON.parse(text)
+    expect(h.orderQueries).toEqual([{ eqs: [["shop_id", "shop-1"]], ids: [A, B, C, Z] }])
+    expect(body.verdicts).not.toHaveProperty(Z)
+    expect(body).toEqual({
+      verdicts: {
+        [A]: { eligible: true, reported: false },
+        [B]: { eligible: false, reported: false },
+        [C]: { eligible: false, reported: true },
+      },
+    })
+    expect(h.verdictRefs.map((r: any) => r.orderId)).toEqual([A, B, C])
+    expect(text).not.toContain("TRK")
+    expect(text.toLowerCase()).not.toContain("kuntanii")
+    expect(text).not.toContain("reason")
+  })
+  it("drops ids that are not UUIDs before querying", async () => {
+    await get(`?eligibility=a,${A},../x,%27or%271`)
+    expect(h.orderQueries).toEqual([{ eqs: [["shop_id", "shop-1"]], ids: [A] }])
+  })
+  it("decide responses never name the supplier, for every outcome", async () => {
+    const outcomes: any[] = [
+      { ok: true, reportReference: "RPT-2" },
+      { ok: false, status: 400, error: "This order can't be reported." },
+      { ok: false, status: 502, error: "Could not file the report. Please try again later." },
+    ]
+    for (const o of outcomes) {
+      h.decide = o
+      const text = await (await post({ requestId: "r1", decision: "confirm" })).text()
+      expect(text.toLowerCase()).not.toContain("kuntanii")
+    }
   })
   it("empty eligibility gives empty verdicts", async () => {
     expect(await (await get("?eligibility=")).json()).toEqual({ verdicts: {} })

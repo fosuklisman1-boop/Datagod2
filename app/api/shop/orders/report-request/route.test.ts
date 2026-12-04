@@ -26,7 +26,8 @@ vi.mock("@/lib/kuntanii-report/requests", () => ({
 import { POST } from "./route"
 
 const send = (body: unknown) => POST(new Request("http://x", { method: "POST", body: JSON.stringify(body) }) as any)
-const valid = { shopSlug: "my-shop", phone: "0244123456", orderId: "o1" }
+const OID = "11111111-1111-4111-8111-111111111111"
+const valid = { shopSlug: "my-shop", phone: "0244123456", orderId: OID }
 
 beforeEach(() => {
   Object.assign(h, { allowed: [true, true], limitCalls: [], outcome: { ok: true }, throws: false, calls: [] })
@@ -36,7 +37,13 @@ describe("POST /api/shop/orders/report-request", () => {
   it("forwards to createBuyerRequest and returns requested:true only", async () => {
     const res = await send(valid)
     expect(await res.json()).toEqual({ requested: true })
-    expect(h.calls).toEqual([{ shopSlug: "my-shop", phone: "0244123456", shopOrderId: "o1" }])
+    expect(h.calls).toEqual([{ shopSlug: "my-shop", phone: "0244123456", shopOrderId: OID }])
+  })
+  it("404 'Order not found' for a non-UUID order id, nothing forwarded", async () => {
+    const res = await send({ ...valid, orderId: "o1" })
+    expect(res.status).toBe(404)
+    expect(await res.json()).toEqual({ error: "Order not found" })
+    expect(h.calls).toEqual([])
   })
   it("uses a per-IP limit and a second per-number limit keyed by the last 9 digits", async () => {
     await send(valid)

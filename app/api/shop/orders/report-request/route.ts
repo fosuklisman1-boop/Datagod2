@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { applyRateLimit } from "@/lib/rate-limiter"
 import { createBuyerRequest, last9 } from "@/lib/kuntanii-report/requests"
+import { UUID_RE } from "@/lib/kuntanii-report/uuid"
 
 // Public: a storefront buyer asks the owner to report a missing order. Responses never carry
 // supplier names, tracking ids or report ids.
@@ -22,6 +23,8 @@ export async function POST(request: NextRequest) {
   if (!shopSlug || !orderId || last9(phone).length < 9) {
     return NextResponse.json({ error: "Shop, phone number and order are required" }, { status: 400 })
   }
+
+  if (!UUID_RE.test(orderId)) return NextResponse.json({ error: "Order not found" }, { status: 404 })
 
   const perPhone = await applyRateLimit(request, "shop-report-request-phone", 5, 60_000, last9(phone))
   if (!perPhone.allowed) return NextResponse.json(TOO_MANY, { status: 429 })

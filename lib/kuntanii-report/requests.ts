@@ -3,6 +3,7 @@ import type { SupabaseLike } from "@/lib/mtn-providers/kuntanii-disputes"
 import { sanitizeShopHandle } from "@/lib/shop-handle"
 import { loadReportVerdicts, refKey, type ReportBlock, type ReportRef } from "./eligibility"
 import { fileForOrder, type FileDeps } from "./file-for-order"
+import { OWNER_COPY, ownerCopy } from "./owner-copy"
 
 export type RequestOutcome = { ok: true; reportReference?: string } | { ok: false; status: number; error: string }
 
@@ -128,7 +129,8 @@ export async function decideRequest(
   if (error) return { ok: false, status: 502, error: "Could not load the request" }
   if (!req) return { ok: false, status: 404, error: "Request not found" }
 
-  const { data: order } = await db.from("shop_orders").select("id,shop_id").eq("id", req.shop_order_id).maybeSingle()
+  const { data: order, error: oErr } = await db.from("shop_orders").select("id,shop_id").eq("id", req.shop_order_id).maybeSingle()
+  if (oErr) return { ok: false, status: 502, error: "Could not load the request" }
   if (!order) return { ok: false, status: 404, error: "Request not found" }
   if (input.actor === "owner" && (!input.ownerShopId || input.ownerShopId !== order.shop_id)) {
     return { ok: false, status: 404, error: "Request not found" }
@@ -150,6 +152,13 @@ export async function decideRequest(
 
   if (input.decision === "dismiss") {
     return (await settle({ status: "dismissed" })) ?? { ok: true }
+  }
+
+  // Owners are customers: they get fixed copy, never supplier text. Admins keep the detail.
+  const failure = (res: { status: number; reason: string; error: string }): RequestOutcome => {
+    if (input.actor !== "owner") return { ok: false, status: res.status, error: res.error }
+    const c = ownerCopy({ ok: false, status: res.status, reason: res.reason })
+    return { ok: false, status: c.status, error: c.message }
   }
 
   try {
@@ -178,12 +187,12 @@ export async function decideRequest(
           const s = await settle({ status: "filed", report_id: found[0].id })
           return s && s.ok === false && s.status === 502 ? s : { ok: true }
         }
-        return { ok: false, status: res.status, error: res.error }
+        return failure(res)
       }
       if (res.status === 400 && res.reason !== "filing_failed") {
-        return (await settle({ status: "dismissed", dismiss_reason: res.reason })) ?? { ok: false, status: 400, error: res.error }
+        return (await settle({ status: "dismissed", dismiss_reason: res.reason })) ?? failure(res)
       }
-      return { ok: false, status: res.status, error: res.error }
+      return failure(res)
     }
     const { data: filed } = await db
       .from("kuntanii_not_received_reports")
@@ -195,6 +204,7 @@ export async function decideRequest(
     if (failed && failed.ok === false && failed.status !== 409) return failed
     return { ok: true, reportReference: res.reportReference }
   } catch (e) {
+    if (input.actor === "owner") return { ok: false, status: 502, error: OWNER_COPY.retry }
     return { ok: false, status: 502, error: e instanceof Error ? e.message : "Filing failed" }
   }
 }

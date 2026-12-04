@@ -3,6 +3,7 @@ import { supabaseAdmin } from "@/lib/supabase"
 import { loadReportVerdicts, refKey } from "@/lib/kuntanii-report/eligibility"
 import { decideRequest, listPendingRequests } from "@/lib/kuntanii-report/requests"
 import { authenticateShopOwner } from "@/lib/kuntanii-report/owner-auth"
+import { UUID_RE } from "@/lib/kuntanii-report/uuid"
 
 const FAIL = { error: "Something went wrong, please try again" }
 const MAX_IDS = 200
@@ -16,8 +17,8 @@ export async function GET(request: NextRequest) {
     if (raw === null) {
       return NextResponse.json({ requests: await listPendingRequests({ shopId: auth.shopId }) })
     }
-    const ids = [...new Set(raw.split(",").map((s) => s.trim()).filter(Boolean))].slice(0, MAX_IDS)
-    const verdicts: Record<string, { eligible: boolean; reason?: string }> = {}
+    const ids = [...new Set(raw.split(",").map((s) => s.trim()).filter((s) => UUID_RE.test(s)))].slice(0, MAX_IDS)
+    const verdicts: Record<string, { eligible: boolean; reported: boolean }> = {}
     if (ids.length) {
       const { data, error } = await (supabaseAdmin as any).from("shop_orders").select("id").eq("shop_id", auth.shopId).in("id", ids)
       if (error) return NextResponse.json(FAIL, { status: 502 })
@@ -25,8 +26,9 @@ export async function GET(request: NextRequest) {
       const map = await loadReportVerdicts(supabaseAdmin as any, own, "owner")
       for (const ref of own) {
         const v = map.get(refKey(ref))
-        // Ids and report ids stay server-side.
-        verdicts[ref.orderId] = v?.eligible ? { eligible: true } : { eligible: false, reason: v ? v.reason : "no_attempt" }
+        // Owners are customers: no reason codes, tracking ids or report ids, only whether a report exists.
+        const reported = !!v && !v.eligible && (v.reason === "already_reported" || v.reason === "report_open")
+        verdicts[ref.orderId] = { eligible: !!v?.eligible, reported }
       }
     }
     return NextResponse.json({ verdicts })

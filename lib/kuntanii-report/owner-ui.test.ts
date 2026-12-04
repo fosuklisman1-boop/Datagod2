@@ -22,7 +22,7 @@ describe("verdictFor", () => {
     expect(verdictFor({ x1: { eligible: true } }, "x1")).toEqual({ eligible: true })
   })
   it("also accepts a shop:<id> key", () => {
-    expect(verdictFor({ "shop:x1": { eligible: false, reason: "too_soon" } }, "x1")).toEqual({ eligible: false, reason: "too_soon" })
+    expect(verdictFor({ "shop:x1": { eligible: false, reported: false } }, "x1")).toEqual({ eligible: false, reported: false })
   })
   it("returns undefined when absent", () => {
     expect(verdictFor({}, "x1")).toBeUndefined()
@@ -30,13 +30,14 @@ describe("verdictFor", () => {
 })
 
 describe("isReported", () => {
-  it("is true for open/already reported reasons", () => {
-    expect(isReported({ eligible: false, reason: "report_open" })).toBe(true)
-    expect(isReported({ eligible: false, reason: "already_reported" })).toBe(true)
+  it("is true only when the route says reported", () => {
+    expect(isReported({ eligible: false, reported: true })).toBe(true)
   })
   it("is false otherwise", () => {
     expect(isReported({ eligible: true })).toBe(false)
-    expect(isReported({ eligible: false, reason: "too_soon" })).toBe(false)
+    expect(isReported({ eligible: true, reported: false })).toBe(false)
+    expect(isReported({ eligible: false, reported: false })).toBe(false)
+    expect(isReported({ eligible: false })).toBe(false)
     expect(isReported(undefined)).toBe(false)
   })
 })

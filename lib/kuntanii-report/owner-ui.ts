@@ -1,7 +1,8 @@
-import { chunk, ELIGIBILITY_CHUNK, type Verdict } from "./admin-ui"
+import { chunk, ELIGIBILITY_CHUNK } from "./admin-ui"
 
 export { chunk, ELIGIBILITY_CHUNK }
-export type { Verdict }
+/** What the owner route returns per order: no reason codes, just whether a report already exists. */
+export type Verdict = { eligible: boolean; reported?: boolean }
 
 type OrderLite = { id: string; type: string; status: string }
 
@@ -19,7 +20,7 @@ export function verdictFor(verdicts: Record<string, Verdict>, orderId: string): 
 
 /** True when a report is already open or was filed for this order. */
 export function isReported(v: Verdict | undefined): boolean {
-  return v?.eligible === false && (v.reason === "report_open" || v.reason === "already_reported")
+  return v?.eligible === false && v.reported === true
 }
 
 export function reportFailureMessage(body: { error?: string } | null | undefined, status: number): string {

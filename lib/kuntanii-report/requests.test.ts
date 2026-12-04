@@ -205,6 +205,36 @@ describe("decideRequest", () => {
     expect(r).toMatchObject({ ok: false, status: 409 })
     expect(db.tables.kuntanii_report_requests[0].status).toBe("pending")
   })
+  it("shop_orders lookup error -> 502, not a 404", async () => {
+    const db = mk({ kuntanii_report_requests: [pendingReq()] })
+    db.failSelect = (t: string) => (t === "shop_orders" ? { message: "relation shop_orders broke" } : null)
+    const r = await decideRequest({ ...base, decision: "dismiss", actor: "admin" }, { db, now })
+    expect(r).toMatchObject({ ok: false, status: 502 })
+  })
+  it("owner never sees supplier text from a failed filing", async () => {
+    const db = mk({ kuntanii_report_requests: [pendingReq()] })
+    const file = vi.fn().mockResolvedValue({ ok: false, status: 503, error: "Kuntanii API down: kuntanii_secret_table" })
+    const r = await decideRequest({ ...base, decision: "confirm", actor: "owner", ownerShopId: "s1" }, { db, file, now })
+    expect(r).toEqual({ ok: false, status: 502, error: "Could not file the report. Please try again later." })
+  })
+  it("owner block text is generic and never names the supplier", async () => {
+    const db = mk({
+      kuntanii_report_requests: [pendingReq()],
+      mtn_fulfillment_tracking: [
+        { id: "t1", provider: "kuntanii", status: "completed", order_type: "shop", shop_order_id: "o1", order_id: "o1", created_at: "2026-12-04T08:00:00Z", updated_at: now.toISOString() },
+      ],
+    })
+    const r = await decideRequest({ ...base, decision: "confirm", actor: "owner", ownerShopId: "s1" }, { db, file: vi.fn(), now })
+    expect(r).toEqual({ ok: false, status: 400, error: "This order can't be reported." })
+  })
+  it("owner thrown error hides the message; admin keeps it", async () => {
+    const mkDb = () => mk({ kuntanii_report_requests: [pendingReq()] })
+    const file = vi.fn().mockRejectedValue(new Error("insert into kuntanii_x failed"))
+    const o = await decideRequest({ ...base, decision: "confirm", actor: "owner", ownerShopId: "s1" }, { db: mkDb(), file, now })
+    expect(o).toEqual({ ok: false, status: 502, error: "Could not file the report. Please try again later." })
+    const a = await decideRequest({ ...base, decision: "confirm", actor: "admin" }, { db: mkDb(), file, now })
+    expect((a as any).error).toBe("insert into kuntanii_x failed")
+  })
   it("thrown error -> 502, request unchanged", async () => {
     const db = mk({ kuntanii_report_requests: [pendingReq()] })
     const file = vi.fn().mockRejectedValue(new Error("boom"))
