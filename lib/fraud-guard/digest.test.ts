@@ -74,6 +74,59 @@ describe("buildFraudGuardSummary", () => {
   })
 })
 
+/** Honours order/range like PostgREST; ties without an id order come back in a different order on every call. */
+function pagingDb(events: { id: number; rule: string; verdict: string; last_seen_at: string }[]) {
+  let callNo = 0
+  return {
+    from(table: string) {
+      if (table === "fraud_guard_runs") return fakeDb({ fraud_guard_runs: [] }).from(table)
+      const orders: string[] = []
+      let range: [number, number] | null = null
+      let limit: number | null = null
+      const b: any = {
+        select: () => b,
+        gte: () => b,
+        eq: () => b,
+        order: (col: string) => (orders.push(col), b),
+        limit: (n: number) => ((limit = n), b),
+        range: (a: number, z: number) => ((range = [a, z]), b),
+        then: (res: (v: unknown) => void) => {
+          callNo++
+          const rows = [...events].sort((x, y) => {
+            if (x.last_seen_at !== y.last_seen_at) return x.last_seen_at < y.last_seen_at ? -1 : 1
+            return orders.includes("id") ? x.id - y.id : ((x.id * 7 + callNo * 13) % 11) - ((y.id * 7 + callNo * 13) % 11) || x.id - y.id
+          })
+          const out = range ? rows.slice(range[0], range[1] + 1) : rows.slice(0, limit ?? rows.length)
+          res({ data: out, error: null })
+        },
+      }
+      return b
+    },
+  }
+}
+
+describe("buildFraudGuardSummary paging", () => {
+  it("counts exactly when many rows share one timestamp across a page boundary", async () => {
+    const events = Array.from({ length: 2500 }, (_, i) => ({
+      id: i + 1,
+      rule: i % 2 === 0 ? "H1" : "C1",
+      verdict: i % 5 === 0 ? "exempt" : "fail",
+      last_seen_at: i < 1900 ? "2026-12-04T01:00:00Z" : "2026-12-04T02:00:00Z",
+    }))
+    const s = await buildFraudGuardSummary(pagingDb(events), "2026-12-04T00:00:00Z")
+    const total = Object.values(s.byRule).reduce((n, c) => n + c.fails + c.exempt, 0)
+    expect(total).toBe(2500)
+    expect(s.byRule.H1.fails + s.byRule.H1.exempt).toBe(1250)
+    expect(s.byRule.C1.fails + s.byRule.C1.exempt).toBe(1250)
+    expect(s.byRule.H1.exempt + s.byRule.C1.exempt).toBe(500)
+  })
+
+  it("throws instead of under-counting when the page cap is hit", async () => {
+    const events = Array.from({ length: 50_000 }, (_, i) => ({ id: i + 1, rule: "H1", verdict: "fail", last_seen_at: "2026-12-04T01:00:00Z" }))
+    await expect(buildFraudGuardSummary(pagingDb(events), "2026-12-04T00:00:00Z")).rejects.toThrow(/more than/)
+  })
+})
+
 describe("runFraudGuardDigest", () => {
   const mkDb = (settings: unknown, error = false) => ({
     from(table: string) {

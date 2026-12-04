@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { supabase } from "@/lib/supabase"
-import { toast } from "sonner"
+import { Button } from "@/components/ui/button"
 import { Loader2, ShieldCheck } from "lucide-react"
 import type { FraudGuardSummary } from "@/lib/fraud-guard/digest"
 
@@ -11,9 +11,11 @@ import type { FraudGuardSummary } from "@/lib/fraud-guard/digest"
 export function FraudGuardPanel() {
   const [summary, setSummary] = useState<FraudGuardSummary | null>(null)
   const [loading, setLoading] = useState(true)
+  const [failed, setFailed] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
+    setFailed(false)
     try {
       const { data: { session } } = await supabase.auth.getSession()
       const res = await fetch("/api/admin/fraud-guard/summary?days=1", {
@@ -22,7 +24,8 @@ export function FraudGuardPanel() {
       if (!res.ok) throw new Error("load failed")
       setSummary(await res.json())
     } catch {
-      toast.error("Failed to load Fraud Guard")
+      setSummary(null)
+      setFailed(true)
     } finally {
       setLoading(false)
     }
@@ -43,8 +46,13 @@ export function FraudGuardPanel() {
         <p className="text-xs text-muted-foreground">Last 24 hours. Nothing is blocked; flags are for review only.</p>
       </CardHeader>
       <CardContent className="pt-0">
-        {loading || !summary ? (
+        {loading ? (
           <div className="flex justify-center p-6"><Loader2 className="w-5 h-5 animate-spin" /></div>
+        ) : failed || !summary ? (
+          <div className="flex flex-col items-center gap-3 p-6 text-center">
+            <p className="text-sm text-muted-foreground">Could not load Fraud Guard</p>
+            <Button variant="outline" size="sm" onClick={load}>Retry</Button>
+          </div>
         ) : (
           <div className="grid gap-6 lg:grid-cols-2">
             <div>

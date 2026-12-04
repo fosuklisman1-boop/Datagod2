@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest"
 import { NextRequest } from "next/server"
 
-const h = vi.hoisted(() => ({ admin: true, since: [] as string[] }))
+const h = vi.hoisted(() => ({ admin: true, since: [] as string[], fail: false }))
 
 vi.mock("@/lib/admin-auth", () => ({
   verifyAdminAccess: async () =>
@@ -12,6 +12,7 @@ vi.mock("@/lib/admin-auth", () => ({
 vi.mock("@/lib/api-v2/store", () => ({ getAdminClient: () => ({}) }))
 vi.mock("@/lib/fraud-guard/digest", () => ({
   buildFraudGuardSummary: async (_db: unknown, since: string) => {
+    if (h.fail) throw new Error("db down")
     h.since.push(since)
     return { evaluated: 7, byRule: { H1: { fails: 1, exempt: 0, unknown: 0 } }, latest: [] }
   },
@@ -25,6 +26,18 @@ describe("GET /api/admin/fraud-guard/summary", () => {
   beforeEach(() => {
     h.admin = true
     h.since = []
+    h.fail = false
+  })
+
+  it("500 with a generic message when the summary throws", async () => {
+    h.fail = true
+    const res = await GET(req())
+    expect(res.status).toBe(500)
+    expect(JSON.stringify(await res.json())).not.toMatch(/db down/)
+  })
+
+  it("400 for days=1.5", async () => {
+    expect((await GET(req("?days=1.5"))).status).toBe(400)
   })
 
   it("401 for a non-admin", async () => {

@@ -39,13 +39,15 @@ async function readAll(db: SupabaseLike, table: string, columns: string, tsColum
       .select(columns)
       .gte(tsColumn, sinceIso)
       .order(tsColumn, { ascending: true })
+      .order("id", { ascending: true }) // unique tie-breaker: one sweep writes many rows with the same now()
       .range(page * PAGE, page * PAGE + PAGE - 1)
     if (error) throw new Error(`fraud guard summary: ${table} read failed`)
     const batch = (data ?? []) as Record<string, unknown>[]
     rows.push(...batch)
-    if (batch.length < PAGE) break
+    if (batch.length < PAGE) return rows
   }
-  return rows
+  // Cap hit with a full last page: counts would be silently low. Throw so the digest sends nothing and the route 500s.
+  throw new Error(`fraud guard summary: ${table} has more than ${MAX_PAGES * PAGE} rows in the window`)
 }
 
 /** Throws when a read fails, so callers never present a false all-clear. */
