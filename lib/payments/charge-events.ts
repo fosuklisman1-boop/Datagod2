@@ -1433,25 +1433,47 @@ export async function handleChargeSuccess(data: ChargeEventData): Promise<NextRe
       } else if (plan) {
         // Order: replay check, subscription row, then the role. A replay must not touch the role, and a
         // failed subscription insert must not leave a dealer with no record.
-        const { data: existingSub } = await supabase.from("user_subscriptions").select("id").eq("payment_reference", reference).maybeSingle()
-        if (existingSub) return alreadyProcessedResponse("completed")
+        // A replay may heal a half-finished earlier attempt (paid active subscription, role still 'user'):
+        // role only, no SMS, no notification, no insert. Any other role is left alone.
+        const healRoleOnReplay = async (sub: { status?: string } | null) => {
+          if (sub?.status !== "active") return
+          const { data: current } = await supabase.from("users").select("role").eq("id", upgradeUserId).maybeSingle()
+          if (current?.role !== "user") return
+          const { error: healError } = await supabase.from("users").update({ role: "dealer", updated_at: new Date().toISOString() }).eq("id", upgradeUserId).eq("role", "user")
+          if (healError) console.error(`[WEBHOOK] Dealer role heal failed: reference ${reference}: ${healError.message}`)
+        }
+        const { data: existingSub } = await supabase.from("user_subscriptions").select("id, status").eq("payment_reference", reference).maybeSingle()
+        if (existingSub) {
+          await healRoleOnReplay(existingSub)
+          return alreadyProcessedResponse("completed")
+        }
         {
           // Lifetime plans (DIAMOND, duration_days 9999999) overshoot year 9999, which JS prints as an
           // extended-year string Postgres rejects. Clamp to the last representable instant: never expires.
+          // An invalid duration (NaN) is not a lifetime plan: it counts as a failed insert below.
           const endDate = new Date()
           endDate.setDate(endDate.getDate() + plan.duration_days)
           const maxEnd = new Date("9999-12-31T23:59:59.999Z")
-          if (!(endDate.getTime() <= maxEnd.getTime())) endDate.setTime(maxEnd.getTime())
+          const endIsValid = Number.isFinite(endDate.getTime())
+          if (endIsValid && endDate.getTime() > maxEnd.getTime()) endDate.setTime(maxEnd.getTime())
 
-          const { error: subscriptionInsertError } = await supabase.from("user_subscriptions").insert([{
-            user_id: upgradeUserId,
-            plan_id: planId,
-            start_date: new Date().toISOString(),
-            end_date: endDate.toISOString(),
-            status: "active",
-            payment_reference: reference,
-            amount_paid: amount / 100,
-          }])
+          const subscriptionInsertError: { message: string; code?: string } | null = !endIsValid
+            ? { message: "invalid subscription end date (plan duration)" }
+            : (await supabase.from("user_subscriptions").insert([{
+                user_id: upgradeUserId,
+                plan_id: planId,
+                start_date: new Date().toISOString(),
+                end_date: endDate.toISOString(),
+                status: "active",
+                payment_reference: reference,
+                amount_paid: amount / 100,
+              }])).error
+          if (subscriptionInsertError?.code === "23505") {
+            // The same reference was saved by a concurrent delivery: already processed, no alert.
+            const { data: dupSub } = await supabase.from("user_subscriptions").select("id, status").eq("payment_reference", reference).maybeSingle()
+            await healRoleOnReplay(dupSub)
+            return alreadyProcessedResponse("completed")
+          }
           if (subscriptionInsertError) {
             // Paid, but no subscription row: do not grant the role. 200 so the gateway stops retrying.
             console.error(`[WEBHOOK] Dealer subscription row not saved, role NOT granted: reference ${reference}: ${subscriptionInsertError.message}`)

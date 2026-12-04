@@ -6,7 +6,11 @@ const h = vi.hoisted(() => {
   type Row = Record<string, any>
   const tables: Record<string, Row[]> = {}
   const ops: string[] = []
-  const state = { subInsertError: null as null | { message: string }, roleUpdateError: null as null | { message: string } }
+  const state = {
+    subInsertError: null as null | { message: string; code?: string },
+    roleUpdateError: null as null | { message: string },
+    hideFirstSubLookup: false,
+  }
   const fake: any = {
     from(table: string) {
       const filters: ((r: Row) => boolean)[] = []
@@ -25,7 +29,10 @@ const h = vi.hoisted(() => {
           if (table === "user_subscriptions" && !state.subInsertError) tables[table] = [...(tables[table] ?? []), ...ins]
           return q
         },
-        maybeSingle: async () => ({ data: rows()[0] ?? null, error: null }),
+        maybeSingle: async () => {
+          if (table === "user_subscriptions" && state.hideFirstSubLookup) { state.hideFirstSubLookup = false; return { data: null, error: null } }
+          return { data: rows()[0] ?? null, error: null }
+        },
         single: async () => ({ data: rows()[0] ?? null, error: null }),
         then: (ok: any, ko: any) => {
           let error: any = null
@@ -84,6 +91,8 @@ beforeEach(() => {
   h.ops.length = 0
   h.state.subInsertError = null
   h.state.roleUpdateError = null
+  h.state.hideFirstSubLookup = false
+  h.fake.auth.admin.updateUserById.mockClear()
   h.notifyAdmins.mockClear()
   h.sendSMS.mockClear()
 })
@@ -91,7 +100,8 @@ beforeEach(() => {
 describe("dealer upgrade order of operations", () => {
   it("replayed reference with an existing subscription: no role write, no side effects", async () => {
     seed("REF-1")
-    h.tables.user_subscriptions = [{ id: "s1", user_id: USER, plan_id: PLAN, payment_reference: "REF-1" }]
+    h.tables.users[0].role = "dealer"
+    h.tables.user_subscriptions = [{ id: "s1", user_id: USER, plan_id: PLAN, payment_reference: "REF-1", status: "active" }]
     const res = await pay("REF-1")
     expect(roleWrites()).toEqual([])
     expect(h.ops).not.toContain("user_subscriptions.insert")
@@ -100,7 +110,87 @@ describe("dealer upgrade order of operations", () => {
     expect(h.fake.auth.admin.updateUserById).not.toHaveBeenCalled()
     expect(res).not.toBeNull()
     expect(await res!.json()).toEqual({ received: true })
+    expect(h.tables.users[0].role).toBe("dealer")
+  })
+
+  it("replay with an active sub and role 'user' heals the role only: no SMS, notification or insert", async () => {
+    seed("REF-H1")
+    h.tables.user_subscriptions = [{ id: "s1", user_id: USER, plan_id: PLAN, payment_reference: "REF-H1", status: "active" }]
+    const res = await pay("REF-H1")
+    expect(h.tables.users[0].role).toBe("dealer")
+    expect(roleWrites()).toEqual(['users.update:"dealer"'])
+    expect(h.ops).not.toContain("user_subscriptions.insert")
+    expect(h.ops).not.toContain("notifications.insert")
+    expect(h.sendSMS).not.toHaveBeenCalled()
+    expect(h.notifyAdmins).not.toHaveBeenCalled()
+    expect(await res!.json()).toEqual({ received: true })
+  })
+
+  it("replay with an inactive sub does not heal", async () => {
+    seed("REF-H4")
+    h.tables.user_subscriptions = [{ id: "s1", user_id: USER, plan_id: PLAN, payment_reference: "REF-H4", status: "expired" }]
+    await pay("REF-H4")
+    expect(roleWrites()).toEqual([])
     expect(h.tables.users[0].role).toBe("user")
+  })
+
+  it("replay with role 'admin' makes no write", async () => {
+    seed("REF-H2")
+    h.tables.users[0].role = "admin"
+    h.tables.user_subscriptions = [{ id: "s1", user_id: USER, plan_id: PLAN, payment_reference: "REF-H2", status: "active" }]
+    await pay("REF-H2")
+    expect(roleWrites()).toEqual([])
+    expect(h.tables.users[0].role).toBe("admin")
+  })
+
+  it("replay with role 'dealer' makes no write", async () => {
+    seed("REF-H3")
+    h.tables.users[0].role = "dealer"
+    h.tables.user_subscriptions = [{ id: "s1", user_id: USER, plan_id: PLAN, payment_reference: "REF-H3", status: "active" }]
+    await pay("REF-H3")
+    expect(roleWrites()).toEqual([])
+  })
+
+  it("insert fails with 23505 (concurrent duplicate): no admin alert, already processed, role healed", async () => {
+    seed("REF-D")
+    h.tables.user_subscriptions = [{ id: "s1", user_id: USER, plan_id: PLAN, payment_reference: "REF-D", status: "active" }]
+    h.state.hideFirstSubLookup = true
+    h.state.subInsertError = { message: "duplicate key", code: "23505" }
+    const res = await pay("REF-D")
+    expect(h.notifyAdmins).not.toHaveBeenCalled()
+    expect(await res!.json()).toEqual({ received: true })
+    expect(h.ops).not.toContain("notifications.insert")
+    expect(h.sendSMS).not.toHaveBeenCalled()
+    expect(h.tables.users[0].role).toBe("dealer")
+  })
+
+  it("invalid plan duration (undefined / NaN): no insert, no role, admins alerted, 200 order_closed", async () => {
+    for (const bad of [undefined, NaN]) {
+      h.ops.length = 0
+      h.notifyAdmins.mockClear()
+      seed("REF-N")
+      h.tables.subscription_plans[0].duration_days = bad
+      const res = await pay("REF-N")
+      expect(h.ops).not.toContain("user_subscriptions.insert")
+      expect(roleWrites()).toEqual([])
+      expect(h.notifyAdmins).toHaveBeenCalledTimes(1)
+      expect(h.notifyAdmins.mock.calls[0][1]).toBe("dealer_upgrade_subscription_failed")
+      expect(await res!.json()).toEqual({ received: true, order_closed: true })
+    }
+  })
+
+  it("clamp boundary: a long but valid end date is kept, one past year 9999 is clamped", async () => {
+    seed("REF-B1")
+    h.tables.subscription_plans[0].duration_days = 2900000 // about year 9965
+    await pay("REF-B1")
+    const end = h.tables.user_subscriptions[0].end_date as string
+    expect(end).not.toBe("9999-12-31T23:59:59.999Z")
+    expect(new Date(end).getUTCFullYear()).toBeLessThan(9999)
+    seed("REF-B2")
+    h.tables.user_subscriptions = []
+    h.tables.subscription_plans[0].duration_days = 3000000 // about year 10200
+    await pay("REF-B2")
+    expect(h.tables.user_subscriptions[0].end_date).toBe("9999-12-31T23:59:59.999Z")
   })
 
   it("subscription insert error: no role write, admins notified, 200 so the gateway stops retrying", async () => {
@@ -117,6 +207,9 @@ describe("dealer upgrade order of operations", () => {
     expect(String(msg)).not.toContain("0200000111")
     expect(res).not.toBeNull()
     expect(res!.status).toBe(200)
+    expect(await res!.json()).toEqual({ received: true, order_closed: true })
+    expect(h.ops).not.toContain("notifications.insert")
+    expect(h.sendSMS).not.toHaveBeenCalled()
     expect(h.tables.users[0].role).toBe("user")
   })
 
@@ -162,9 +255,12 @@ describe("dealer upgrade order of operations", () => {
   it("role update failing after the subscription was saved notifies admins", async () => {
     seed("REF-5")
     h.state.roleUpdateError = { message: "boom" }
-    await pay("REF-5")
+    const res = await pay("REF-5")
     expect(h.ops).toContain("user_subscriptions.insert")
     expect(h.notifyAdmins).toHaveBeenCalledTimes(1)
+    expect(h.notifyAdmins.mock.calls[0][1]).toBe("dealer_upgrade_role_failed")
     expect(h.notifyAdmins.mock.calls[0][2]).toBe("REF-5")
+    expect(res).toBeNull()
+    expect(h.tables.users[0].role).toBe("user")
   })
 })
