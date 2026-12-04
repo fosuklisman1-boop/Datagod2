@@ -37,6 +37,7 @@ const BATCH_A = new Set(
     "delete-old-complaints", // daily 90-day retention sweep; re-running is harmless (selects only expired rows)
     "ai-conversations-retention", // daily 30-day transcript sweep; re-running is harmless (selects only expired rows)
     "phone-login-retention", // daily; deletes rows past their cutoff; re-running is harmless
+    "fraud-guard-scan", // hourly; report-only (writes fraud events + run rows); overlap-safe: events are UNIQUE per rule/subject; no-op while scan_enabled is off
     "api-v2-risk", // every 5 min; report-only (alerts admins); overlap-safe: UNIQUE alert buckets, notify only inserted rows; no-op while alerts are off
     "api-v2-balance-alerts", // every 15 min; developer low-balance notices; overlap-safe: the scan disarms rows under ordered row locks (once per crossing)
     "api-v2-log-retention", // daily; deletes api_v2_logs rows older than 25 months (max 5000 per call); re-running is harmless
