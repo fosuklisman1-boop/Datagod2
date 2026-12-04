@@ -12,12 +12,13 @@ SET LOCAL statement_timeout = '60s';
 
 CREATE TABLE IF NOT EXISTS public.fraud_guard_settings (
   id             boolean     PRIMARY KEY DEFAULT true CHECK (id),
-  scan_enabled   boolean     NOT NULL DEFAULT true,
+  -- Off until the controller turns it on after the prod EXPLAIN check of the evaluators.
+  scan_enabled   boolean     NOT NULL DEFAULT false,
   digest_enabled boolean     NOT NULL DEFAULT true,
   rules          jsonb       NOT NULL DEFAULT '{}'::jsonb,
   updated_at     timestamptz NOT NULL DEFAULT now()
 );
-INSERT INTO public.fraud_guard_settings (id) VALUES (true) ON CONFLICT (id) DO NOTHING;
+INSERT INTO public.fraud_guard_settings (id, scan_enabled) VALUES (true, false) ON CONFLICT (id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS public.fraud_guard_events (
   id            bigserial   PRIMARY KEY,
@@ -32,6 +33,18 @@ CREATE TABLE IF NOT EXISTS public.fraud_guard_events (
   first_seen_at timestamptz NOT NULL DEFAULT now(),
   last_seen_at  timestamptz NOT NULL DEFAULT now(),
   UNIQUE (rule, subject_table, subject_id)
+);
+-- fraud_guard_close_case looks for any failing event of a subject: this partial index matches its `verdict = 'fail'` predicate.
+CREATE INDEX IF NOT EXISTS fraud_guard_events_subject_fail_idx
+  ON public.fraud_guard_events (subject_table, subject_id) WHERE verdict = 'fail';
+CREATE INDEX IF NOT EXISTS fraud_guard_events_last_seen_idx ON public.fraud_guard_events (last_seen_at);
+
+-- Per-source scan cursor: each hourly sweep resumes where the last one stopped (NULL = start the window again).
+CREATE TABLE IF NOT EXISTS public.fraud_guard_cursors (
+  source     text        PRIMARY KEY,
+  after_ts   timestamptz NULL,
+  after_id   text        NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS public.fraud_guard_runs (
@@ -104,6 +117,10 @@ GRANT ALL ON TABLE public.fraud_guard_settings TO service_role;
 ALTER TABLE public.fraud_guard_events ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.fraud_guard_events FROM PUBLIC, anon, authenticated;
 GRANT ALL ON TABLE public.fraud_guard_events TO service_role;
+
+ALTER TABLE public.fraud_guard_cursors ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.fraud_guard_cursors FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE public.fraud_guard_cursors TO service_role;
 
 ALTER TABLE public.fraud_guard_runs ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.fraud_guard_runs FROM PUBLIC, anon, authenticated;

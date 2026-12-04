@@ -9,7 +9,7 @@ DECLARE
   v_sig int;
   v_colour text;
 BEGIN
-  FOREACH v_t IN ARRAY ARRAY['fraud_guard_settings','fraud_guard_events','fraud_guard_runs','fraud_cases','fraud_guard_role_changes','payment_disputes'] LOOP
+  FOREACH v_t IN ARRAY ARRAY['fraud_guard_settings','fraud_guard_events','fraud_guard_runs','fraud_cases','fraud_guard_role_changes','payment_disputes','fraud_guard_cursors'] LOOP
     IF to_regclass('public.' || v_t) IS NULL THEN RAISE EXCEPTION 'FAIL table missing %', v_t; END IF;
     IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = ('public.' || v_t)::regclass) THEN RAISE EXCEPTION 'FAIL rls %', v_t; END IF;
     IF has_table_privilege('anon', 'public.' || v_t, 'SELECT') OR has_table_privilege('authenticated', 'public.' || v_t, 'SELECT') THEN
@@ -20,6 +20,13 @@ BEGIN
 
   SELECT count(*) INTO v_n FROM public.fraud_guard_settings;
   IF v_n <> 1 THEN RAISE EXCEPTION 'FAIL settings row count %', v_n; END IF;
+  IF (SELECT scan_enabled FROM public.fraud_guard_settings WHERE id) IS DISTINCT FROM false THEN RAISE EXCEPTION 'FAIL scan_enabled must seed false'; END IF;
+
+  FOREACH v_t IN ARRAY ARRAY['fraud_guard_events_subject_fail_idx','fraud_guard_events_last_seen_idx'] LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'fraud_guard_events' AND indexname = v_t) THEN
+      RAISE EXCEPTION 'FAIL index missing %', v_t;
+    END IF;
+  END LOOP;
 
   SELECT count(*) INTO v_n FROM information_schema.columns
     WHERE table_schema = 'public' AND table_name = 'wallet_payments'

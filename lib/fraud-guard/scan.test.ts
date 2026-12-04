@@ -5,7 +5,11 @@ type RpcResult = { data: unknown; error: { message?: string } | null }
 type RpcImpl = (fn: string, args: Record<string, unknown>) => RpcResult | Promise<RpcResult>
 
 /** Fake client: a settings read, a run-row insert/update recorder and a scripted rpc. */
-function fake(opts: { scan?: boolean | null; settingsError?: boolean; rpc?: RpcImpl } = {}) {
+function fake(
+  opts: { scan?: boolean | null; settingsError?: boolean; rpc?: RpcImpl; cursors?: Record<string, { after_ts: string | null; after_id: string | null }>; cursorReadError?: boolean; cursorWriteError?: boolean } = {}
+) {
+  const cursors: Record<string, { after_ts: string | null; after_id: string | null }> = opts.cursors ?? {}
+  const cursorWrites: Array<{ source: string; after_ts: string | null; after_id: string | null }> = []
   const runs: Record<number, Record<string, unknown>> = {}
   const updates: { id: number; patch: Record<string, unknown> }[] = []
   let nextId = 1
@@ -25,6 +29,20 @@ function fake(opts: { scan?: boolean | null; settingsError?: boolean; rpc?: RpcI
                   : { data: opts.scan === null ? null : { scan_enabled: opts.scan ?? true }, error: null },
             }),
           }),
+        }
+      }
+      if (table === "fraud_guard_cursors") {
+        return {
+          select: async () =>
+            opts.cursorReadError
+              ? { data: null, error: { message: "cursor read boom" } }
+              : { data: Object.entries(cursors).map(([source, c]) => ({ source, ...c })), error: null },
+          upsert: async (row: { source: string; after_ts: string | null; after_id: string | null }) => {
+            if (opts.cursorWriteError) return { error: { message: "cursor write boom" } }
+            cursorWrites.push({ source: row.source, after_ts: row.after_ts, after_id: row.after_id })
+            cursors[row.source] = { after_ts: row.after_ts, after_id: row.after_id }
+            return { error: null }
+          },
         }
       }
       if (table === "fraud_guard_runs") {
@@ -50,7 +68,7 @@ function fake(opts: { scan?: boolean | null; settingsError?: boolean; rpc?: RpcI
       throw new Error("unexpected table " + table)
     }),
   }
-  return { client, rpc, runs, updates }
+  return { client, rpc, runs, updates, cursors, cursorWrites }
 }
 
 const page = (o: Record<string, unknown>) => ({ data: { evaluated: 0, fails: 0, exempt: 0, next_ts: null, next_id: null, done: true, ...o }, error: null })
@@ -137,12 +155,90 @@ describe("runFraudGuardSweep", () => {
       },
     })
     const out = await runFraudGuardSweep(f.client, () => t, 100)
-    // 3 calls fit (checked at 0, 40, 80); the 4th check sees 120 >= 100.
+    // Each source gets one page (its slice is gone after it), until the whole budget is spent: pages at t=0, 40, 80.
     expect(f.rpc).toHaveBeenCalledTimes(3)
-    expect(out).toHaveLength(1)
-    expect(out[0]).toMatchObject({ source: "orders", evaluated: 30, fails: 3 })
+    expect(out.map((r) => r.source)).toEqual(["orders", "shop_orders", "api_orders"])
+    expect(out[0]).toMatchObject({ source: "orders", evaluated: 10, fails: 1 })
     expect(f.updates.at(-1)?.patch.finished_at).toBeTruthy()
-    expect(f.updates.at(-1)?.patch.evaluated).toBe(30)
     expect(f.rpc.mock.calls.some((c) => c[0] === "fraud_guard_eval_roles")).toBe(false)
+  })
+})
+
+describe("runFraudGuardSweep fair slices and cursors", () => {
+  it("a slow orders source still lets credits and roles run in the same sweep", async () => {
+    let t = 0
+    const f = fake({
+      rpc: (fn) => {
+        if (fn === "fraud_guard_eval_orders") {
+          t += 400 // every orders page eats 40% of the budget and never finishes
+          return page({ evaluated: 300, next_ts: "2026-12-04T01:00:00Z", next_id: "o" + t, done: false })
+        }
+        return page({ evaluated: 1 })
+      },
+    })
+    const out = await runFraudGuardSweep(f.client, () => t, 1000)
+    const names = f.rpc.mock.calls.map((c) => c[0])
+    expect(names.filter((n) => n === "fraud_guard_eval_orders")).toHaveLength(1) // capped by its slice (one page)
+    expect(names).toContain("fraud_guard_eval_credits")
+    expect(names).toContain("fraud_guard_eval_roles")
+    expect(out.map((r) => r.source)).toEqual([...FRAUD_GUARD_SOURCES, "roles"])
+    // the unfinished orders cursor is saved for the next sweep
+    expect(f.cursors.orders).toEqual({ after_ts: "2026-12-04T01:00:00Z", after_id: "o400" })
+  })
+
+  it("resumes each source from its saved cursor on the next sweep", async () => {
+    const f = fake({
+      cursors: { orders: { after_ts: "2026-12-04T02:00:00Z", after_id: "resume-me" } },
+    })
+    await runFraudGuardSweep(f.client, () => 0)
+    const first = f.rpc.mock.calls.find((c) => c[0] === "fraud_guard_eval_orders")!
+    expect(first[1]).toEqual({ p_after_ts: "2026-12-04T02:00:00Z", p_after_id: "resume-me", p_limit: 300 })
+    const other = f.rpc.mock.calls.find((c) => c[0] === "fraud_guard_eval_credits")!
+    expect(other[1]).toEqual({ p_after_ts: null, p_after_id: null, p_limit: 300 })
+  })
+
+  it("saves the cursor after each page and resets it to NULL when done", async () => {
+    const f = fake({
+      rpc: (fn, args) => {
+        if (fn !== "fraud_guard_eval_orders") return page({})
+        if (args.p_after_ts == null) return page({ evaluated: 300, next_ts: "2026-12-04T03:00:00Z", next_id: "p1", done: false })
+        return page({ evaluated: 5, done: true })
+      },
+    })
+    await runFraudGuardSweep(f.client, () => 0)
+    const w = f.cursorWrites.filter((x) => x.source === "orders")
+    expect(w).toEqual([
+      { source: "orders", after_ts: "2026-12-04T03:00:00Z", after_id: "p1" },
+      { source: "orders", after_ts: null, after_id: null },
+    ])
+    expect(f.cursors.orders).toEqual({ after_ts: null, after_id: null })
+  })
+
+  it("roles keeps calling while done is false, within its slice", async () => {
+    let n = 0
+    const f = fake({
+      rpc: (fn) => {
+        if (fn !== "fraud_guard_eval_roles") return page({})
+        n++
+        return page({ evaluated: 300, done: n >= 3 })
+      },
+    })
+    const out = await runFraudGuardSweep(f.client, () => 0)
+    expect(f.rpc.mock.calls.filter((c) => c[0] === "fraud_guard_eval_roles")).toHaveLength(3)
+    expect(out.find((r) => r.source === "roles")!.evaluated).toBe(900)
+    expect(f.cursorWrites.some((x) => x.source === "roles")).toBe(false)
+  })
+
+  it("fails open when the cursor read or write fails: starts from NULL and records the error", async () => {
+    const r = fake({ cursorReadError: true, cursors: { orders: { after_ts: "2026-12-04T02:00:00Z", after_id: "x" } } })
+    const out = await runFraudGuardSweep(r.client, () => 0)
+    expect(r.rpc.mock.calls.find((c) => c[0] === "fraud_guard_eval_orders")![1]).toEqual({ p_after_ts: null, p_after_id: null, p_limit: 300 })
+    expect(out.map((x) => x.source)).toEqual([...FRAUD_GUARD_SOURCES, "roles"])
+    expect(Object.values(r.runs).some((x) => typeof x.error === "string" && String(x.error).includes("cursor read boom"))).toBe(true)
+
+    const w = fake({ cursorWriteError: true })
+    const out2 = await runFraudGuardSweep(w.client, () => 0)
+    expect(out2).toHaveLength(FRAUD_GUARD_SOURCES.length + 1)
+    expect(out2.find((x) => x.source === "orders")!.error).toContain("cursor write boom")
   })
 })

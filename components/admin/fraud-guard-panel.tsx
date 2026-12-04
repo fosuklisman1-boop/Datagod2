@@ -58,7 +58,7 @@ export function FraudGuardPanel() {
             <div>
               <div className="rounded-md border p-3 mb-3">
                 <div className="text-xl font-semibold text-primary">{summary.evaluated}</div>
-                <div className="text-xs text-muted-foreground">Checked</div>
+                <div className="text-xs text-muted-foreground">Row checks</div>
               </div>
               {rules.length === 0 ? (
                 <p className="text-sm text-muted-foreground">No flags in this period.</p>

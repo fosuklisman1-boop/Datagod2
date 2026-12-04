@@ -6,7 +6,7 @@ const empty: FraudGuardSummary = { evaluated: 0, byRule: {}, latest: [] }
 describe("digestSms", () => {
   it("zero fails: says nothing would have been held, and that nothing was blocked", () => {
     const s = digestSms({ ...empty, evaluated: 12 }, "2026-12-05")
-    expect(s).toBe("Fraud Guard (watch mode) 2026-12-05: 12 checked, 0 would have been held. Nothing was blocked. Details: /admin/security")
+    expect(s).toBe("Fraud Guard (watch mode) 2026-12-05: 12 row checks, 0 would have been held. Nothing was blocked. Details: /admin/security")
     expect(s).toContain("0 would have been held")
     expect(s).toContain("Nothing was blocked")
   })
@@ -140,9 +140,20 @@ describe("runFraudGuardDigest", () => {
 
   it("sends one SMS through notifyAdmins when enabled", async () => {
     const notify = vi.fn(async () => {})
-    await runFraudGuardDigest(mkDb({ digest_enabled: true }), notify, now)
+    await runFraudGuardDigest(mkDb({ digest_enabled: true, scan_enabled: true }), notify, now)
     expect(notify).toHaveBeenCalledTimes(1)
-    expect(notify).toHaveBeenCalledWith(expect.stringContaining("2026-12-05: 3 checked"), "fraud_guard_digest", undefined, false)
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("2026-12-05: 3 row checks"), "fraud_guard_digest", undefined, false)
+  })
+
+  it("while the scan is off it says so and never claims an all-clear", async () => {
+    for (const settings of [{ digest_enabled: true, scan_enabled: false }, { digest_enabled: true }]) {
+      const notify = vi.fn(async () => {})
+      await runFraudGuardDigest(mkDb(settings), notify, now)
+      expect(notify).toHaveBeenCalledTimes(1)
+      const msg = (notify.mock.calls[0] as unknown[])[0] as string
+      expect(msg).toContain("Fraud Guard scan is off")
+      expect(msg).not.toMatch(/Nothing was blocked|would have been held|row checks/)
+    }
   })
 
   it("sends nothing when disabled, missing or unreadable", async () => {

@@ -8,7 +8,7 @@ const read = (f: string) => readFileSync(join(process.cwd(), "migrations", f), "
 const FILE = "0207_fraud_guard_core.sql"
 const SELFTEST_FILE = "0207_fraud_guard_core.selftest.sql"
 const migration = () => read(FILE)
-const TABLES = ["fraud_guard_settings", "fraud_guard_events", "fraud_guard_runs", "fraud_cases", "fraud_guard_role_changes", "payment_disputes"]
+const TABLES = ["fraud_guard_settings", "fraud_guard_events", "fraud_guard_runs", "fraud_cases", "fraud_guard_role_changes", "payment_disputes", "fraud_guard_cursors"]
 
 describe("0207 migration text", () => {
   it("is one transaction with timeouts and exactly one COMMIT", () => {
@@ -84,6 +84,35 @@ describe.skipIf(!PGliteCtor)("0207 in PGlite", () => {
     expect(c.rows[0]).toMatchObject({ colour: "red", status: "shadow", n: 1 })
     const s = await db.query("select count(*)::int n from public.fraud_guard_settings")
     expect(s.rows[0].n).toBe(1)
+  }, 60_000)
+
+  it("seeds scan_enabled false (and defaults it false), digest_enabled stays true", async () => {
+    const db = await fresh()
+    await db.exec(migration())
+    const s = await db.query("select scan_enabled, digest_enabled from public.fraud_guard_settings")
+    expect(s.rows[0]).toMatchObject({ scan_enabled: false, digest_enabled: true })
+    const d = await db.query(
+      "select column_default from information_schema.columns where table_name='fraud_guard_settings' and column_name='scan_enabled'"
+    )
+    expect(d.rows[0].column_default).toBe("false")
+  }, 60_000)
+
+  it("creates the two event indexes and the cursor table (service role only)", async () => {
+    const db = await fresh()
+    await db.exec(migration())
+    await db.exec(migration())
+    const ix = await db.query("select indexname, indexdef from pg_indexes where tablename='fraud_guard_events'")
+    const subj = ix.rows.find((r: any) => r.indexname === "fraud_guard_events_subject_fail_idx")
+    expect(subj.indexdef).toMatch(/\(subject_table, subject_id\)/)
+    expect(subj.indexdef).toMatch(/WHERE \(?verdict = 'fail'/)
+    expect(ix.rows.some((r: any) => r.indexname === "fraud_guard_events_last_seen_idx")).toBe(true)
+    await db.exec(`INSERT INTO public.fraud_guard_cursors(source, after_ts, after_id) VALUES ('orders', now(), 'x')`)
+    const t = await db.query("select updated_at from public.fraud_guard_cursors where source='orders'")
+    expect(t.rows[0].updated_at).toBeTruthy()
+    const priv = await db.query(
+      "select has_table_privilege('anon','public.fraud_guard_cursors','SELECT') a, has_table_privilege('authenticated','public.fraud_guard_cursors','SELECT') b, has_table_privilege('service_role','public.fraud_guard_cursors','SELECT') c"
+    )
+    expect(priv.rows[0]).toEqual({ a: false, b: false, c: true })
   }, 60_000)
 
   it("refuses an invalid verdict with 23514", async () => {

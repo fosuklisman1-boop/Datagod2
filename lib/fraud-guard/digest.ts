@@ -89,7 +89,7 @@ export function digestSms(s: FraudGuardSummary, day: string): string {
   const failing = Object.entries(s.byRule).filter(([, c]) => c.fails > 0)
   const totalFails = failing.reduce((n, [, c]) => n + c.fails, 0)
   const list = totalFails > 0 ? ` (${failing.map(([rule, c]) => `${rule} ${c.fails}`).join(", ")})` : ""
-  return `Fraud Guard (watch mode) ${day}: ${s.evaluated} checked, ${totalFails} would have been held${list}. Nothing was blocked. Details: /admin/security`
+  return `Fraud Guard (watch mode) ${day}: ${s.evaluated} row checks, ${totalFails} would have been held${list}. Nothing was blocked. Details: /admin/security`
 }
 
 export type DigestNotify = (message: string, type: string, reference?: string, skipEmailFallback?: boolean) => Promise<void>
@@ -97,15 +97,22 @@ export type DigestNotify = (message: string, type: string, reference?: string, s
 /** Sends nothing unless digest_enabled is exactly true (a missing or unreadable settings row means no SMS). */
 export async function runFraudGuardDigest(db: SupabaseLike, notify: DigestNotify, now: () => number): Promise<boolean> {
   let enabled = false
+  let scanOn = false
   try {
-    const { data, error } = await db.from("fraud_guard_settings").select("digest_enabled").eq("id", true).maybeSingle()
+    const { data, error } = await db.from("fraud_guard_settings").select("digest_enabled,scan_enabled").eq("id", true).maybeSingle()
     enabled = !error && data?.digest_enabled === true
+    scanOn = !error && data?.scan_enabled === true
   } catch {
     enabled = false
   }
   if (!enabled) return false
 
   const t = now()
+  if (!scanOn) {
+    // No checks ran, so never say "nothing was blocked" as if they had.
+    await notify(`Fraud Guard (watch mode) ${new Date(t).toISOString().slice(0, 10)}: Fraud Guard scan is off, so no checks ran.`, "fraud_guard_digest", undefined, false)
+    return true
+  }
   const summary = await buildFraudGuardSummary(db, new Date(t - 24 * 60 * 60 * 1000).toISOString())
   await notify(digestSms(summary, new Date(t).toISOString().slice(0, 10)), "fraud_guard_digest", undefined, false)
   return true
