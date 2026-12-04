@@ -4,6 +4,7 @@ import { getWholesaleCredits } from "./wholesale"
 import { notifyAdminSmsShortfall } from "./notify"
 import { isSmsEnabled } from "./kill-switch"
 import { writeAuditLog } from "./moderation-service"
+import { notifyAdmins } from "@/lib/sms-service"
 
 const supabaseAdmin = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -139,13 +140,51 @@ async function issueUnits(
 }
 
 /** Has this credit ref already landed? Used to avoid a double-refund when an issuance RPC
- *  committed but its response was lost in transit. */
-async function refLanded(ref: string): Promise<"credited" | "pending" | null> {
-  const { data: tx } = await supabaseAdmin.from("sms_unit_transactions").select("id").eq("ref", ref).maybeSingle()
+ *  committed but its response was lost in transit. "unknown" = the lookup itself failed, so
+ *  we cannot tell; callers must NOT refund on unknown. */
+async function refLanded(ref: string): Promise<"credited" | "pending" | "unknown" | null> {
+  const { data: tx, error: txErr } = await supabaseAdmin.from("sms_unit_transactions").select("id").eq("ref", ref).maybeSingle()
+  if (txErr) return "unknown"
   if (tx) return "credited"
-  const { data: pc } = await supabaseAdmin.from("sms_pending_credits").select("id").eq("ref", ref).maybeSingle()
+  const { data: pc, error: pcErr } = await supabaseAdmin.from("sms_pending_credits").select("id").eq("ref", ref).maybeSingle()
+  if (pcErr) return "unknown"
   if (pc) return "pending"
   return null
+}
+
+/** Refund a wallet-paid units purchase whose units were never issued. credit_wallet_safely is
+ *  idempotent on (user, reference, credit), so a retry cannot pay twice; "already processed" is
+ *  success. If the credit errors or throws, tell the admins (user id + amount only, no PII) so a
+ *  person can refund by hand. Never throws. Reference shape is what migration 0210 (rule C2,
+ *  sms_refund) expects: sms-refund-<wallet ref>. */
+async function refundWalletPurchase(userId: string, amount: number, walletRef: string): Promise<void> {
+  const reference = `sms-refund-${walletRef}`
+  try {
+    const { error } = await supabaseAdmin.rpc("credit_wallet_safely", {
+      p_user_id: userId,
+      p_amount: amount,
+      p_reference_id: reference,
+      p_description: "SMS units purchase failed: refund",
+      p_source: "sms_refund",
+    })
+    if (!error) return
+    console.error("[SMS-REFUND] credit_wallet_safely failed:", error.message)
+  } catch (e) {
+    console.error("[SMS-REFUND] credit_wallet_safely threw:", e instanceof Error ? e.message : e)
+  }
+  await alertManualRefund(userId, amount, "automatic refund failed")
+}
+
+/** Ask a person to look at a wallet-paid purchase by hand. Message carries user id and amount only. */
+async function alertManualRefund(userId: string, amount: number, why: string): Promise<void> {
+  try {
+    await notifyAdmins(
+      `SMS units purchase needs a manual wallet check (${why}): user ${userId}, GHS ${amount}. Units were not confirmed delivered.`,
+      "sms_refund_failed",
+    )
+  } catch (e) {
+    console.error("[SMS-REFUND] admin alert failed:", e instanceof Error ? e.message : e)
+  }
 }
 
 /** Returns true if the account may purchase bundles or initiate sends. */
@@ -189,8 +228,12 @@ export async function purchaseBundleViaWallet(userId: string, accountId: string,
     // was lost), refunding would hand back cash for units the user kept — so only refund
     // when the ref is absent from BOTH the ledger and the pending table.
     const landed = await refLanded(ref)
+    if (landed === "unknown") {
+      await alertManualRefund(userId, Number(b.price_ghs), "could not confirm whether units landed")
+      return { ok: false, error: "Failed to credit units" }
+    }
     if (!landed) {
-      await supabaseAdmin.rpc("deduct_wallet", { p_user_id: userId, p_amount: -b.price_ghs }) // refund
+      await refundWalletPurchase(userId, Number(b.price_ghs), ref)
       return { ok: false, error: "Failed to credit units (refunded)" }
     }
     await recordRevenue(ref, Number(b.price_ghs))
@@ -245,8 +288,12 @@ export async function purchaseUnitsByQuantity(
   const res = await issueUnits(accountId, credits, "bundle_wallet", ref, cost)
   if (!res.ok) {
     const landed = await refLanded(ref)
+    if (landed === "unknown") {
+      await alertManualRefund(userId, cost, "could not confirm whether units landed")
+      return { ok: false, error: "Failed to credit units" }
+    }
     if (!landed) {
-      await supabaseAdmin.rpc("deduct_wallet", { p_user_id: userId, p_amount: -cost }) // refund
+      await refundWalletPurchase(userId, cost, ref)
       return { ok: false, error: "Failed to credit units (refunded)" }
     }
     await recordRevenue(ref, cost)

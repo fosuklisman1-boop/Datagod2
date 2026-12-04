@@ -105,6 +105,7 @@ vi.mock("@supabase/supabase-js", () => ({ createClient: () => h.fake }))
 vi.mock("./wholesale", () => ({ getWholesaleCredits: () => Promise.resolve(h.state.wholesale) }))
 vi.mock("./kill-switch", () => ({ isSmsEnabled: () => Promise.resolve(h.state.smsEnabled) }))
 vi.mock("./notify", () => ({ notifyAdminSmsShortfall: (...a: any[]) => { h.notifySpy(...a); return Promise.resolve() } }))
+vi.mock("@/lib/sms-service", () => ({ notifyAdmins: () => Promise.resolve() }))
 
 import { purchaseBundleViaWallet, purchaseUnitsByQuantity, quoteCredits, getPricePerCredit, creditUnitsForPaystack, allocateUnits, canDeleteBundle, BUNDLE_DELETE_MIN_INACTIVE_MS, deleteBundle, validateBundleInput } from "./bundle-service"
 
@@ -170,10 +171,13 @@ describe("purchaseBundleViaWallet (solvency-gated)", () => {
     const res = await purchaseBundleViaWallet("u1", "acc1", "b1")
     expect(res.ok).toBe(false)
     expect(res.error).toMatch(/refunded/)
-    // debit + failed credit + refund (a second deduct_wallet, negative amount)
+    // one debit, then the refund goes through the idempotent credit (never a negative deduct_wallet)
     const debits = h.state.calls.filter((c) => c.fn === "deduct_wallet")
-    expect(debits).toHaveLength(2)
-    expect(debits[1].args.p_amount).toBeLessThan(0)
+    expect(debits).toHaveLength(1)
+    expect(debits[0].args.p_amount).toBeGreaterThan(0)
+    const refunds = h.state.calls.filter((c) => c.fn === "credit_wallet_safely")
+    expect(refunds).toHaveLength(1)
+    expect(refunds[0].args.p_source).toBe("sms_refund")
   })
 
   it("issuance errors BUT credit actually landed → NO refund (avoids double money)", async () => {
