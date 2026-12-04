@@ -75,6 +75,7 @@ const CATALOGUED = [
   "DELETE /api/admin/scheduled-tasks/:id",
   "GET /api/admin/security-alerts",
   "POST /api/admin/security-alerts",
+  "GET /api/admin/fraud-guard/summary",
   "GET /api/admin/ai-conversations",
   "GET /api/admin/ai-conversations/:id",
   "POST /api/admin/ai-conversations/:id/review",
@@ -87,7 +88,7 @@ const EXCLUDED_HERE = ["POST /api/admin/api-v1/retirement/notify"]
 describe("platform catalog coverage", () => {
   it("catalogues exactly the listed routes, registered in CATALOG, none pending or excluded", () => {
     expect(PLATFORM_ENTRIES.map((e) => key(e.method, e.path)).sort()).toEqual([...CATALOGUED].sort())
-    expect(CATALOGUED.length).toBe(60)
+    expect(CATALOGUED.length).toBe(61)
     // Phone login: the AI may read the status, never switch the code check off (security control).
     expect(EXCLUDED.find((x) => key(x.method, x.path) === "POST /api/admin/phone-login")?.reason).toMatch(/security control/)
     expect(CATALOGUED).not.toContain("POST /api/admin/phone-login")

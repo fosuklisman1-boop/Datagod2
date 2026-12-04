@@ -1118,6 +1118,13 @@ export const PLATFORM_ENTRIES: CatalogEntry[] = [
     kind: "lookup", risk: "normal", auth: "admin",
     resultKeep: ["alerts[].id", "alerts[].created_at", "alerts[].severity", "alerts[].category", "alerts[].title", "alerts[].acknowledged_at", "unackedCount"],
   }),
+  // Fraud Guard watch mode: counts and the latest flags (rule, table, id, reason, time only; no names, phones or detail)
+  mk({
+    id: "fraud_guard.summary", page: SECURITY, summary: "Show Fraud Guard watch-mode results for the last 1 to 14 days: how many records were checked, flags per rule (nothing is blocked), and the latest flags.",
+    method: "GET", path: "/api/admin/fraud-guard/summary", query: z.object({ days: z.number().int().min(1).max(14).optional() }).strict(),
+    kind: "lookup", risk: "normal", auth: "admin",
+    resultKeep: ["evaluated", "byRule", "latest[].rule", "latest[].subject_table", "latest[].subject_id", "latest[].reason", "latest[].last_seen_at"],
+  }),
   // Phone login: read-only here; the switch write is excluded (it turns the new-device SMS code check on or off)
   mk({
     id: "phone_login.status", page: SECURITY, summary: "Show whether phone-number sign-in and the new-device SMS code are switched on, and the last 24 hours of phone sign-ins, codes sent and passed, and lockouts (counts only).",
