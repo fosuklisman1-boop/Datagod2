@@ -1436,8 +1436,12 @@ export async function handleChargeSuccess(data: ChargeEventData): Promise<NextRe
         const { data: existingSub } = await supabase.from("user_subscriptions").select("id").eq("payment_reference", reference).maybeSingle()
         if (existingSub) return alreadyProcessedResponse("completed")
         {
+          // Lifetime plans (DIAMOND, duration_days 9999999) overshoot year 9999, which JS prints as an
+          // extended-year string Postgres rejects. Clamp to the last representable instant: never expires.
           const endDate = new Date()
           endDate.setDate(endDate.getDate() + plan.duration_days)
+          const maxEnd = new Date("9999-12-31T23:59:59.999Z")
+          if (!(endDate.getTime() <= maxEnd.getTime())) endDate.setTime(maxEnd.getTime())
 
           const { error: subscriptionInsertError } = await supabase.from("user_subscriptions").insert([{
             user_id: upgradeUserId,

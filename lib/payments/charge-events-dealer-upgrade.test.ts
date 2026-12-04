@@ -132,6 +132,23 @@ describe("dealer upgrade order of operations", () => {
     expect(res).toBeNull()
   })
 
+  it("lifetime plan (duration_days 9999999): end_date is clamped to 9999-12-31 and the role is then set", async () => {
+    seed("REF-6")
+    h.tables.subscription_plans[0].duration_days = 9999999
+    await pay("REF-6")
+    expect(h.tables.user_subscriptions[0].end_date).toBe("9999-12-31T23:59:59.999Z")
+    expect(h.ops.indexOf('users.update:"dealer"')).toBeGreaterThan(h.ops.indexOf("user_subscriptions.insert"))
+    expect(h.tables.users[0].role).toBe("dealer")
+  })
+
+  it("a normal 30-day plan keeps a real end date about 30 days out", async () => {
+    seed("REF-7")
+    await pay("REF-7")
+    const days = (new Date(h.tables.user_subscriptions[0].end_date).getTime() - Date.now()) / 86400000
+    expect(days).toBeGreaterThan(29.9)
+    expect(days).toBeLessThan(30.1)
+  })
+
   it("an existing dealer buying again with a NEW reference still gets a new subscription", async () => {
     seed("REF-4")
     h.tables.users[0].role = "dealer"
