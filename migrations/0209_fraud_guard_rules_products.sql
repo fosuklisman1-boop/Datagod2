@@ -344,12 +344,9 @@ BEGIN
         END IF;
       END IF;
 
-      -- H1: gateway only, one probe each. The Paystack charge uses reference = order id and no AFA writer inserts payment_attempts;
-      -- the webhook (charge-events.ts:484-506) flips payment_status to completed and stamps paystack_reference, which is the evidence.
-      v_paid := r.payment_status = 'completed' AND r.paystack_reference IS NOT NULL;
-      IF NOT v_paid THEN
-        v_paid := EXISTS (SELECT 1 FROM public.hubtel_payments h WHERE h.internal_reference = r.id::text AND h.status = 'paid');
-      END IF;
+      -- H1: gateway only, one probe each. paystack_reference is NOT evidence: lib/ussd/handlers/afa.ts:211-213 stamps it right after
+      -- the charge starts, before any payment, so it only repeats payment_status. No AFA writer inserts payment_attempts.
+      v_paid := EXISTS (SELECT 1 FROM public.hubtel_payments h WHERE h.internal_reference = r.id::text AND h.status = 'paid');
       IF NOT v_paid THEN
         v_paid := EXISTS (SELECT 1 FROM public.payment_attempts a WHERE a.reference = r.id::text AND a.status = 'completed');
       END IF;
@@ -361,7 +358,8 @@ BEGIN
                            WHERE h.order_table = 'ussd_afa_orders' AND h.order_id = r.id AND (h.paid_at IS NOT NULL OR coalesce(h.amount_paid, 0) > 0));
       END IF;
       IF NOT v_paid THEN
-        v_h1 := public.fraud_guard_v('fail', 'no payment found', jsonb_build_object('price', r.amount));
+        -- a Paystack-paid AFA order leaves no durable trace we can check, so this is unknown (opens no case), never fail
+        v_h1 := public.fraud_guard_v('unknown', 'no durable gateway trace', jsonb_build_object('price', r.amount));
       END IF;
       -- H2 is not evaluated for USSD AFA in R1
     END IF;
@@ -407,7 +405,7 @@ BEGIN
       v_h1 := public.fraud_guard_v('exempt', 'admin grant');
     ELSIF r.payment_method = 'free' THEN
       v_h1 := public.fraud_guard_v('exempt', 'free');
-    ELSIF coalesce(r.amount_paid, 0) <= 0 THEN
+    ELSIF coalesce(r.amount_paid, 0) <= 0 AND r.payment_method = 'wallet' THEN
       -- a completed zero-amount activation is a free one (the activation fee defaults to 0); H1/H5 do not apply to token purchases
       v_h1 := public.fraud_guard_v('exempt', 'free');
     ELSE

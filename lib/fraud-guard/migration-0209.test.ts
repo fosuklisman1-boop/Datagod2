@@ -257,7 +257,7 @@ describe.skipIf(!PGliteCtor)("0209 in PGlite", () => {
     expect(e[0]).toMatchObject({ rule: "H1", subject_table: "afa_orders", subject_id: id(72), verdict: "fail" })
   }, 60_000)
 
-  it("ussd_afa_orders: paid attempt / hubtel payment are clean; none fails; pending payment is ignored", async () => {
+  it("ussd_afa_orders: paid attempt / hubtel payment are clean; none is 'unknown' (no case); pending payment is ignored", async () => {
     const db = await fresh()
     await db.exec(`
       INSERT INTO public.ussd_afa_orders(id, amount, paystack_reference, order_status, payment_status, created_at) VALUES
@@ -265,30 +265,36 @@ describe.skipIf(!PGliteCtor)("0209 in PGlite", () => {
         ('${id(83)}', 30.0, NULL, 'completed', 'completed', '${iso(58)}'), ('${id(84)}', 30.0, NULL, 'pending', 'pending', '${iso(57)}');
       INSERT INTO public.payment_attempts(reference, status) VALUES ('PSK-A', 'completed');
       INSERT INTO public.hubtel_transactions(order_table, order_id, paid_at, amount_paid) VALUES ('ussd_afa_orders', '${id(83)}', now(), 30.0);`)
-    expect(await ev(db, "ussd_afa_orders")).toMatchObject({ evaluated: 4, fails: 1 })
-    expect((await events(db)).map((x: any) => x.subject_id)).toEqual([id(82)])
+    expect(await ev(db, "ussd_afa_orders")).toMatchObject({ evaluated: 4, fails: 0 })
+    const e = await events(db)
+    expect(e.map((x: any) => x.subject_id)).toEqual([id(82)])
+    expect(e[0]).toMatchObject({ rule: "H1", verdict: "unknown", reason: "no durable gateway trace" })
+    expect(await caseStatus(db, id(82))).toBeUndefined()
   }, 60_000)
 
-  it("ussd_afa_orders: a Paystack-paid order (paystack_reference set, payment completed, no payment_attempts row) leaves no event", async () => {
+  it("ussd_afa_orders: a completed order whose paystack_reference is set but has no other evidence is H1 unknown, no case (the reference is stamped before payment)", async () => {
     const db = await fresh()
     await db.exec(`
       INSERT INTO public.ussd_afa_orders(id, amount, paystack_reference, order_status, payment_status, created_at)
         VALUES ('${id(151)}', 30.0, '${id(151)}', 'completed', 'completed', '${iso(60)}');`)
     expect(await ev(db, "ussd_afa_orders")).toMatchObject({ evaluated: 1, fails: 0 })
-    expect(await events(db)).toHaveLength(0)
+    const e = await events(db)
+    expect(e).toHaveLength(1)
+    expect(e[0]).toMatchObject({ rule: "H1", verdict: "unknown", reason: "no durable gateway trace" })
+    expect(await caseStatus(db, id(151))).toBeUndefined()
   }, 60_000)
 
-  it("ussd_afa_orders: a Hubtel-paid storefront order (hubtel_payments.internal_reference = id) leaves no event; unpaid still fails", async () => {
+  it("ussd_afa_orders: a Hubtel-paid storefront order (hubtel_payments.internal_reference = id) leaves no event; one with no evidence is unknown", async () => {
     const db = await fresh()
     await db.exec(`
       INSERT INTO public.user_shops(id, user_id) VALUES ('${SHOP}', '${U}');
       INSERT INTO public.ussd_afa_orders(id, shop_id, amount, order_status, payment_status, created_at) VALUES
         ('${id(152)}', '${SHOP}', 30.0, 'completed', 'completed', '${iso(60)}'), ('${id(153)}', '${SHOP}', 30.0, 'completed', 'completed', '${iso(59)}');
       INSERT INTO public.hubtel_payments(reference, internal_reference, status) VALUES ('0123456789abcdef0123456789abcdef', '${id(152)}', 'paid');`)
-    expect(await ev(db, "ussd_afa_orders")).toMatchObject({ evaluated: 2, fails: 1 })
+    expect(await ev(db, "ussd_afa_orders")).toMatchObject({ evaluated: 2, fails: 0 })
     const e = await events(db)
     expect(e).toHaveLength(1)
-    expect(e[0]).toMatchObject({ rule: "H1", subject_id: id(153), verdict: "fail" })
+    expect(e[0]).toMatchObject({ rule: "H1", subject_id: id(153), verdict: "unknown" })
     expect((await db.query("select user_id from public.fraud_guard_events")).rows[0].user_id).toBe(U)
   }, 60_000)
 
@@ -298,7 +304,8 @@ describe.skipIf(!PGliteCtor)("0209 in PGlite", () => {
       UPDATE public.users SET is_suspended = true WHERE id = '${U}';
       INSERT INTO public.user_shops(id, user_id) VALUES ('${SHOP}', '${U}');
       INSERT INTO public.ussd_afa_orders(id, shop_id, amount, paystack_reference, order_status, payment_status, created_at)
-        VALUES ('${id(154)}', '${SHOP}', 30.0, '${id(154)}', 'completed', 'completed', '${iso(60)}');`)
+        VALUES ('${id(154)}', '${SHOP}', 30.0, '${id(154)}', 'completed', 'completed', '${iso(60)}');
+      INSERT INTO public.hubtel_payments(reference, internal_reference, status) VALUES ('fedcba9876543210fedcba9876543210', '${id(154)}', 'paid');`)
     await ev(db, "ussd_afa_orders")
     const e = await events(db)
     expect(e).toHaveLength(1)
@@ -335,6 +342,15 @@ describe.skipIf(!PGliteCtor)("0209 in PGlite", () => {
         VALUES ('${id(181)}', '${id(930)}', '${SHOP}', 0, 'wallet', 'completed', '${iso(60)}');`)
     expect(await ev(db, "ussd_shop_token_purchases")).toMatchObject({ evaluated: 1, fails: 0, exempt: 1 })
     expect((await events(db))[0]).toMatchObject({ rule: "H1", verdict: "exempt", reason: "free" })
+  }, 60_000)
+
+  it("token purchase: a zero-amount completed momo purchase with no evidence is an H1 fail (the free exemption is wallet-only)", async () => {
+    const db = await fresh()
+    await db.exec(`
+      INSERT INTO public.ussd_shop_token_purchases(id, shop_code_id, shop_id, amount_paid, payment_method, payment_status, created_at)
+        VALUES ('${id(182)}', '${id(931)}', '${SHOP}', 0, 'momo', 'completed', '${iso(60)}');`)
+    expect(await ev(db, "ussd_shop_token_purchases")).toMatchObject({ evaluated: 1, fails: 1, exempt: 0 })
+    expect((await events(db))[0]).toMatchObject({ rule: "H1", verdict: "fail", reason: "no payment found" })
   }, 60_000)
 
   it("token purchase: manual is exempt 'admin grant', free is exempt 'free'", async () => {
