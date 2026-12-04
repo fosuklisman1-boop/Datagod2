@@ -97,7 +97,17 @@ BEGIN
      LIMIT v_limit
   LOOP
     v_n := v_n + 1; v_ts := r.ts; v_id := r.id::text;
-    v_rule := NULL; v_c := NULL; v_h3 := NULL; v_o_table := NULL; v_o_id := NULL; v_o_status := NULL;
+    v_c := NULL; v_h3 := NULL; v_o_table := NULL; v_o_id := NULL; v_o_status := NULL;
+    -- the rule follows the source alone, so a row that later turns 'failed' still has its stale verdict cleared
+    v_rule := CASE
+      WHEN r.source = 'wallet_topup' THEN 'C1'
+      WHEN r.source IN ('order_refund', 'bill_refund', 'standard_bundle_refund', 'results_checker_refund', 'results_check_refund',
+                        'airtime_refund', 'refund_clawback_undo', 'sms_refund') THEN 'C2'
+      WHEN r.source = 'admin_operation' THEN 'C3'
+      WHEN r.source = 'leaderboard_prize' THEN 'C4'
+      WHEN r.source = 'momo_claim' THEN 'C5'
+      WHEN r.source = 'debt_recovery' THEN 'C6'
+      ELSE 'C7' END;
 
     IF coalesce(r.status, 'completed') = 'failed' THEN
       NULL; -- a failed top-up log line, no money moved: nothing to prove, stale verdicts are cleared
@@ -238,6 +248,9 @@ BEGIN
           v_c := public.fraud_guard_v('fail', 'unrecognised reference');
         ELSIF NOT EXISTS (SELECT 1 FROM public.results_check_requests q WHERE q.payment_reference = v_code AND q.user_id = r.user_id) THEN
           v_c := public.fraud_guard_v('unknown', 'no durable trace of this refund', jsonb_build_object('amount', r.amount));
+        ELSE
+          -- the writer only refunds when the request insert failed, so a request row means the refund does not belong
+          v_c := public.fraud_guard_v('unknown', 'refund despite request row', jsonb_build_object('amount', r.amount));
         END IF;
 
       ELSIF r.source = 'refund_clawback_undo' THEN
@@ -265,8 +278,10 @@ BEGIN
     ELSIF r.source = 'admin_operation' THEN
       v_rule := 'C3';
       -- admin_wallet_adjust (0171) writes the ledger row and its wallet_credit audit row in one transaction
+      -- the audit row must name this very ledger reference (new_value.reference_id), not just any wallet credit for the user
       IF NOT EXISTS (SELECT 1 FROM public.admin_audit_log a
                       WHERE a.target_user_id = r.user_id AND a.action = 'wallet_credit'
+                        AND a.new_value ->> 'reference_id' = r.reference_id
                         AND a.created_at BETWEEN r.ts - interval '5 minutes' AND r.ts + interval '5 minutes') THEN
         v_c := public.fraud_guard_v('fail', 'no admin audit record', jsonb_build_object('amount', r.amount));
       END IF;
@@ -302,8 +317,22 @@ BEGIN
       v_uid := substring(r.reference_id from '^RECOVERY_FOR_ORDER_(' || v_re || ')$');
       IF v_uid IS NULL THEN
         v_c := public.fraud_guard_v('fail', 'unrecognised reference');
-      ELSIF NOT EXISTS (SELECT 1 FROM public.shop_orders o WHERE o.id = v_uid::uuid) THEN
-        v_c := public.fraud_guard_v('fail', 'no shop order', jsonb_build_object('amount', r.amount));
+      ELSIF (SELECT count(*) FROM public.transactions t2
+              WHERE t2.user_id = r.user_id AND t2.source = 'debt_recovery' AND t2.reference_id = r.reference_id) > 1 THEN
+        v_c := public.fraud_guard_v('fail', 'recovered twice');
+      ELSE
+        -- lib/shop-service.ts createProfitRecord credits the owner of the shop it was given (the order's own shop, or its parent shop for a
+        -- sub-agent sale), at most the profit of that sale
+        SELECT o.shop_id, o.parent_shop_id, o.profit_amount, o.parent_profit_amount INTO x FROM public.shop_orders o WHERE o.id = v_uid::uuid;
+        IF NOT FOUND THEN
+          v_c := public.fraud_guard_v('fail', 'no shop order', jsonb_build_object('amount', r.amount));
+        ELSIF NOT EXISTS (SELECT 1 FROM public.user_shops s WHERE s.id = x.shop_id AND s.user_id = r.user_id)
+          AND NOT EXISTS (SELECT 1 FROM public.user_shops s WHERE s.id = x.parent_shop_id AND s.user_id = r.user_id) THEN
+          v_c := public.fraud_guard_v('fail', 'recovery paid to a non-owner', jsonb_build_object('amount', r.amount));
+        ELSIF r.amount > greatest(coalesce(x.profit_amount, 0), coalesce(x.parent_profit_amount, 0)) + 0.01 THEN
+          v_c := public.fraud_guard_v('fail', 'recovery exceeds profit',
+                   jsonb_build_object('amount', r.amount, 'profit', greatest(coalesce(x.profit_amount, 0), coalesce(x.parent_profit_amount, 0))));
+        END IF;
       END IF;
 
     ELSE
@@ -352,6 +381,7 @@ DECLARE
   v_limit int := greatest(1, least(coalesce(p_limit, 300), 1000));
   v_n int := 0; v_f int := 0;
   v_ok boolean;
+  v_created timestamptz;
 BEGIN
   -- SKIP LOCKED: a concurrent run takes other rows, never the same one twice
   FOR r IN
@@ -368,22 +398,35 @@ BEGIN
     v_ok := (r.op = 'insert' AND r.new_role IN ('user', 'sub_agent'))
          OR (r.old_role = 'sub_agent' AND r.new_role = 'user');
 
-    -- an admin action on this user (role change, set-admin, remove-admin ...)
+    -- signup under the configured default role (app_settings.signup_default_role, 'user' or 'dealer'): the role is set at the user's creation,
+    -- either by the insert itself or by an update right after it
+    IF NOT v_ok AND r.new_role IS NOT NULL THEN
+      SELECT u.created_at INTO v_created FROM public.users u WHERE u.id = r.user_id;
+      v_ok := v_created IS NOT NULL
+          AND r.changed_at BETWEEN v_created - interval '10 minutes' AND v_created + interval '10 minutes'
+          AND r.new_role = (SELECT s.signup_default_role FROM public.app_settings s LIMIT 1);
+    END IF;
+
+    -- an admin role action on this user whose recorded target role is the new role: changeUserRole 'user_role_change' (new_value.role),
+    -- set-admin 'grant_admin' and remove-admin 'revoke_admin'. Other admin actions (wallet, suspend ...) do not explain a role change.
     IF NOT v_ok THEN
       v_ok := EXISTS (SELECT 1 FROM public.admin_audit_log a
                        WHERE a.target_user_id = r.user_id
+                         AND a.action IN ('user_role_change', 'grant_admin', 'revoke_admin')
+                         AND a.new_value ->> 'role' = r.new_role
                          AND a.created_at BETWEEN r.changed_at - interval '10 minutes' AND r.changed_at + interval '10 minutes');
     END IF;
 
-    -- a subscription row created or touched around the change (dealer upgrade, leaderboard dealer days); one probe per column
-    IF NOT v_ok THEN
+    -- a subscription row created or touched around the change; only dealer changes are explained by one: a promotion to dealer needs an
+    -- ACTIVE subscription (dealer upgrade, leaderboard dealer days), a dealer -> user demotion may follow any touch (expiry). One probe per column.
+    IF NOT v_ok AND (r.new_role = 'dealer' OR (r.old_role = 'dealer' AND r.new_role = 'user')) THEN
       v_ok := EXISTS (SELECT 1 FROM public.user_subscriptions s
-                       WHERE s.user_id = r.user_id
+                       WHERE s.user_id = r.user_id AND (r.new_role <> 'dealer' OR s.status = 'active')
                          AND s.created_at BETWEEN r.changed_at - interval '10 minutes' AND r.changed_at + interval '10 minutes');
     END IF;
-    IF NOT v_ok THEN
+    IF NOT v_ok AND (r.new_role = 'dealer' OR (r.old_role = 'dealer' AND r.new_role = 'user')) THEN
       v_ok := EXISTS (SELECT 1 FROM public.user_subscriptions s
-                       WHERE s.user_id = r.user_id
+                       WHERE s.user_id = r.user_id AND (r.new_role <> 'dealer' OR s.status = 'active')
                          AND s.updated_at BETWEEN r.changed_at - interval '10 minutes' AND r.changed_at + interval '10 minutes');
     END IF;
 

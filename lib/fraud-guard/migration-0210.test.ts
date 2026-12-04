@@ -67,7 +67,8 @@ const ROLES = `
 `
 // Columns mirror the real tables (migrations + the code that writes the rows); only what 0207-0210 touch.
 const STUBS = `
-  CREATE TABLE public.users(id uuid PRIMARY KEY, role text, is_suspended boolean DEFAULT false, pricing_mode text NOT NULL DEFAULT 'role');
+  CREATE TABLE public.users(id uuid PRIMARY KEY, role text, is_suspended boolean DEFAULT false, pricing_mode text NOT NULL DEFAULT 'role', created_at timestamptz DEFAULT now());
+  CREATE TABLE public.app_settings(signup_default_role text NOT NULL DEFAULT 'user'); -- singleton row (migrations/20260524_add_signup_default_role.sql)
   CREATE TABLE public.packages(id uuid PRIMARY KEY, price numeric, dealer_price numeric); -- 0208 helpers (SQL-language, checked at create)
   CREATE TABLE public.role_package_prices(role_id uuid, package_id uuid, price numeric);
   CREATE TABLE public.user_package_prices(user_id uuid, package_id uuid, price numeric);
@@ -78,7 +79,7 @@ const STUBS = `
   CREATE TABLE public.wallet_payments(id uuid DEFAULT gen_random_uuid(), user_id uuid, reference text, order_id uuid, order_type text, status text,
     amount numeric, fee numeric, amount_received numeric);
   CREATE TABLE public.order_refunds(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), order_table text, order_id uuid, status text, amount numeric, wallet_user_id uuid);
-  CREATE TABLE public.shop_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), order_status text);
+  CREATE TABLE public.shop_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), order_status text, shop_id uuid, parent_shop_id uuid, profit_amount numeric, parent_profit_amount numeric);
   CREATE TABLE public.ussd_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), order_status text);
   CREATE TABLE public.ussd_shop_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), order_status text);
   CREATE TABLE public.orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), status text); -- 0207 also adds orders.batch_reference
@@ -89,7 +90,7 @@ const STUBS = `
   CREATE TABLE public.results_checker_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, reference_code text, total_paid numeric, status text);
   CREATE TABLE public.results_check_requests(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, payment_reference text);
   CREATE TABLE public.sms_unit_transactions(id bigserial PRIMARY KEY, ref text);
-  CREATE TABLE public.admin_audit_log(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), admin_id uuid, action text, target_user_id uuid, created_at timestamptz DEFAULT now());
+  CREATE TABLE public.admin_audit_log(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), admin_id uuid, action text, target_user_id uuid, old_value jsonb, new_value jsonb, created_at timestamptz DEFAULT now());
   CREATE TABLE public.leaderboard_deliveries(result_id uuid, user_id uuid, prize_type text, order_table text, order_id text);
   CREATE TABLE public.momo_transactions(transaction_id text, status text, claimed_by uuid, amount numeric, net_amount numeric);
   CREATE TABLE public.user_subscriptions(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, status text, end_date timestamptz,
@@ -293,9 +294,10 @@ describe.skipIf(!PGliteCtor)("0210 in PGlite", () => {
     await credit(db, { source: "results_check_refund", ref: "refund-RCK-HAS", amount: 12, minsAgo: 56 })
     await credits(db)
     const e = await events(db)
-    expect(e).toHaveLength(2)
+    expect(e).toHaveLength(3)
     expect(e.find((x: any) => x.subject_id === pend)).toMatchObject({ rule: "C2", verdict: "fail", reason: "order not failed" })
-    expect(e.find((x: any) => x.subject_id === unk)).toMatchObject({ rule: "C2", verdict: "unknown" })
+    expect(e.find((x: any) => x.subject_id === unk)).toMatchObject({ rule: "C2", verdict: "unknown", reason: "no durable trace of this refund" })
+    expect(e.filter((x: any) => x.reason === "refund despite request row")).toHaveLength(1)
     expect(await caseStatus(db, unk)).toBeUndefined()
   }, 60_000)
 
@@ -319,25 +321,104 @@ describe.skipIf(!PGliteCtor)("0210 in PGlite", () => {
     await db.exec(`INSERT INTO public.transactions(user_id, type, source, reference_id, amount, created_at) VALUES
       ('${U}', 'admin_credit', 'admin_operation', 'ADMIN_CREDIT_a', 50, '${iso(60)}'),
       ('${V}', 'admin_credit', 'admin_operation', 'ADMIN_CREDIT_b', 50, '${iso(60)}');
-      INSERT INTO public.admin_audit_log(admin_id, action, target_user_id, created_at) VALUES ('${id(5)}', 'wallet_credit', '${U}', '${new Date(Date.now() - 59.5 * 60_000).toISOString()}')`)
+      INSERT INTO public.admin_audit_log(admin_id, action, target_user_id, new_value, created_at) VALUES
+        ('${id(5)}', 'wallet_credit', '${U}', '{"reference_id":"ADMIN_CREDIT_a"}', '${new Date(Date.now() - 59.5 * 60_000).toISOString()}')`)
     expect(await credits(db)).toMatchObject({ evaluated: 2, fails: 1 })
     const e = await events(db)
     expect(e).toHaveLength(1)
     expect(e[0]).toMatchObject({ rule: "C3", verdict: "fail", reason: "no admin audit record" })
   }, 60_000)
 
+  it("C3: an audit row for the same user that names a different reference_id does not back the credit", async () => {
+    const db = await fresh()
+    await db.exec(`INSERT INTO public.transactions(user_id, type, source, reference_id, amount, created_at) VALUES ('${U}', 'admin_credit', 'admin_operation', 'ADMIN_CREDIT_x', 50, '${iso(60)}');
+      INSERT INTO public.admin_audit_log(admin_id, action, target_user_id, new_value, created_at) VALUES
+        ('${id(5)}', 'wallet_credit', '${U}', '{"reference_id":"ADMIN_CREDIT_other"}', '${iso(60)}'),
+        ('${id(5)}', 'wallet_credit', '${U}', '{}', '${iso(60)}')`)
+    await credits(db)
+    expect((await events(db))[0]).toMatchObject({ rule: "C3", verdict: "fail" })
+  }, 60_000)
+
+  it("C6: shop order owner and recoverable amount are enforced", async () => {
+    const db = await fresh()
+    const [shopU, shopV, parent] = [id(201), id(202), id(203)]
+    await db.exec(`INSERT INTO public.user_shops(id, user_id) VALUES ('${shopU}', '${U}'), ('${shopV}', '${V}'), ('${parent}', '${V}');
+      INSERT INTO public.shop_orders(id, order_status, shop_id, parent_shop_id, profit_amount, parent_profit_amount) VALUES
+        ('${id(211)}', 'completed', '${shopU}', NULL, 5, NULL),
+        ('${id(212)}', 'completed', '${shopV}', NULL, 5, NULL),
+        ('${id(213)}', 'completed', '${shopU}', NULL, 5, NULL),
+        ('${id(214)}', 'completed', '${shopU}', '${parent}', 2, 5)`)
+    await credit(db, { source: "debt_recovery", ref: `RECOVERY_FOR_ORDER_${id(211)}`, amount: 5, minsAgo: 60 })
+    const wrongOwner = await credit(db, { source: "debt_recovery", ref: `RECOVERY_FOR_ORDER_${id(212)}`, amount: 5, minsAgo: 59 })
+    const tooMuch = await credit(db, { source: "debt_recovery", ref: `RECOVERY_FOR_ORDER_${id(213)}`, amount: 5.5, minsAgo: 58 })
+    // the parent's share is credited to the parent shop owner (V) up to the parent profit
+    await credit(db, { source: "debt_recovery", ref: `RECOVERY_FOR_ORDER_${id(214)}`, amount: 5, minsAgo: 57, user: V })
+    await credits(db)
+    const by = Object.fromEntries((await events(db)).map((x: any) => [x.subject_id, `${x.rule}:${x.reason}`]))
+    expect(by[wrongOwner]).toBe("C6:recovery paid to a non-owner")
+    expect(by[tooMuch]).toBe("C6:recovery exceeds profit")
+    expect(Object.keys(by)).toHaveLength(2)
+  }, 60_000)
+
+  it("C6: a second debt_recovery credit with the same reference for the same user is 'recovered twice'", async () => {
+    const db = await fresh()
+    await db.exec(`INSERT INTO public.user_shops(id, user_id) VALUES ('${id(201)}', '${U}');
+      INSERT INTO public.shop_orders(id, order_status, shop_id, profit_amount) VALUES ('${id(211)}', 'completed', '${id(201)}', 5)`)
+    await credit(db, { source: "debt_recovery", ref: `RECOVERY_FOR_ORDER_${id(211)}`, amount: 5, minsAgo: 60 })
+    await credit(db, { source: "debt_recovery", ref: `RECOVERY_FOR_ORDER_${id(211)}`, amount: 5, minsAgo: 59 })
+    await credits(db)
+    expect((await events(db)).map((x: any) => x.reason)).toEqual(["recovered twice", "recovered twice"])
+  }, 60_000)
+
+  it("I3: a credit that was a fail and is then marked failed has its stale event cleared", async () => {
+    const db = await fresh()
+    const tx = await credit(db, { source: "wallet_topup", ref: "PSK-STALE", amount: 50 })
+    await credits(db)
+    expect(await events(db)).toHaveLength(1)
+    await db.exec(`UPDATE public.transactions SET status = 'failed' WHERE id = '${tx}'`)
+    await credits(db)
+    expect(await events(db)).toHaveLength(0)
+    expect(await caseStatus(db, tx)).toBe("cleared")
+  }, 60_000)
+
+  it("malformed references never raise and later rows are still evaluated", async () => {
+    const db = await fresh()
+    const UP = id(1).toUpperCase()
+    const cases: [string, string | null][] = [
+      ["order_refund", "REFUND_xyz"], ["order_refund", null], ["order_refund", `REFUND_${UP}`],
+      ["bill_refund", "bill-refund-xyz"], ["bill_refund", null], ["bill_refund", `bill-refund-${UP}`],
+      ["standard_bundle_refund", "data-refund-xyz"], ["standard_bundle_refund", null],
+      ["airtime_refund", "xyz"], ["airtime_refund", null], ["airtime_refund", UP],
+      ["results_checker_refund", "refund-"], ["results_checker_refund", null],
+      ["results_check_refund", "refund-"], ["results_check_refund", null],
+      ["refund_clawback_undo", "REFUND_CLAWBACK_UNDO_xyz"], ["refund_clawback_undo", null],
+      ["sms_refund", "sms-refund-"], ["sms_refund", null],
+      ["leaderboard_prize", "LB-xyz"], ["leaderboard_prize", null], ["leaderboard_prize", `LB-${UP}`],
+      ["momo_claim", "MOMO-"], ["momo_claim", null],
+      ["debt_recovery", "RECOVERY_FOR_ORDER_xyz"], ["debt_recovery", null], ["debt_recovery", `RECOVERY_FOR_ORDER_${UP}`],
+      ["admin_operation", null], ["wallet_topup", null],
+    ]
+    let i = 0
+    for (const [source, ref] of cases) await credit(db, { source, ref, amount: 1, minsAgo: 200 - i++ })
+    const last = await credit(db, { source: "mystery", ref: "AFTER", amount: 1, minsAgo: 20 })
+    const res = await credits(db, [null, null], 1000)
+    expect(res.evaluated).toBe(cases.length + 1)
+    const e = await events(db)
+    expect(e.some((x: any) => x.subject_id === last && x.rule === "C7")).toBe(true)
+    // every malformed row ends as a fail or unknown verdict, none passes silently
+    expect(e).toHaveLength(cases.length + 1)
+  }, 60_000)
+
   it("C4/C5/C6: prize delivery, claimed MoMo payment and shop order are each the proof; missing proof fails", async () => {
     const db = await fresh()
     await db.exec(`INSERT INTO public.leaderboard_deliveries(result_id, user_id, prize_type) VALUES ('${id(101)}', '${U}', 'wallet_topup');
       INSERT INTO public.momo_transactions(transaction_id, status, claimed_by, amount, net_amount) VALUES
-        ('12345678901', 'claimed', '${U}', 50, 49), ('22222222222', 'pending', NULL, 50, NULL);
-      INSERT INTO public.shop_orders(id, order_status) VALUES ('${id(111)}', 'completed')`)
+        ('12345678901', 'claimed', '${U}', 50, 49), ('22222222222', 'pending', NULL, 50, NULL)`)
     await credit(db, { source: "leaderboard_prize", ref: `LB-${id(101)}`, amount: 20, minsAgo: 60 })
     const lb = await credit(db, { source: "leaderboard_prize", ref: `LB-${id(102)}`, amount: 20, minsAgo: 59 })
     await credit(db, { source: "momo_claim", ref: "MOMO-12345678901", amount: 49, minsAgo: 58 })
     const m1 = await credit(db, { source: "momo_claim", ref: "MOMO-22222222222", amount: 49, minsAgo: 57 })
     const m2 = await credit(db, { source: "momo_claim", ref: "MOMO-12345678901", amount: 60, minsAgo: 56, user: U, status: "completed" })
-    await credit(db, { source: "debt_recovery", ref: `RECOVERY_FOR_ORDER_${id(111)}`, amount: 5, minsAgo: 55 })
     const dr = await credit(db, { source: "debt_recovery", ref: `RECOVERY_FOR_ORDER_${id(112)}`, amount: 5, minsAgo: 54 })
     await credits(db)
     const e = await events(db)
@@ -425,7 +506,7 @@ describe.skipIf(!PGliteCtor)("0210 in PGlite", () => {
         ('${orphanShop}', 'user', 'sub_agent', 'update', ${T}),
         ('${nothing}', 'user', 'dealer', 'update', ${T}),
         ('${adminSignup}', NULL, 'admin', 'insert', ${T});
-      INSERT INTO public.admin_audit_log(admin_id, action, target_user_id, created_at) VALUES ('${id(5)}', 'user_role_change', '${audit}', ${T});
+      INSERT INTO public.admin_audit_log(admin_id, action, target_user_id, new_value, created_at) VALUES ('${id(5)}', 'user_role_change', '${audit}', '{"role":"admin"}', ${T});
       INSERT INTO public.user_subscriptions(user_id, status, end_date, created_at, updated_at) VALUES ('${sub}', 'active', now() + interval '30 days', ${T}, ${T});
       INSERT INTO public.user_shops(user_id, parent_shop_id, created_at) VALUES ('${subAgent}', '${id(500)}', ${T}), ('${orphanShop}', NULL, ${T})`)
     expect(await roles(db, 1000)).toMatchObject({ evaluated: 8, fails: 3 })
@@ -433,6 +514,53 @@ describe.skipIf(!PGliteCtor)("0210 in PGlite", () => {
     expect(flagged).toEqual(["null->admin:insert", "user->dealer:update", "user->sub_agent:update"].sort())
     const who = (await db.query(`select c.user_id::text u from public.fraud_guard_role_changes c join public.fraud_guard_events e on e.subject_id = c.id::text order by 1`)).rows.map((r: any) => r.u)
     expect(who).toEqual([orphanShop, nothing, adminSignup].sort())
+  }, 60_000)
+
+  it("R1: with signup_default_role 'dealer', an insert of dealer and an insert of user then an update to dealer are signups; later promotions are not", async () => {
+    const db = await fresh()
+    await db.exec(`INSERT INTO public.app_settings(signup_default_role) VALUES ('dealer');
+      DELETE FROM public.fraud_guard_role_changes;
+      INSERT INTO public.users(id, role, created_at) VALUES ('${id(3)}', 'dealer', now() - interval '30 minutes'), ('${id(4)}', 'user', now() - interval '30 minutes'),
+        ('${id(5)}', 'user', now() - interval '3 days');
+      DELETE FROM public.fraud_guard_role_changes;
+      INSERT INTO public.fraud_guard_role_changes(user_id, old_role, new_role, op, changed_at) VALUES
+        ('${id(3)}', NULL, 'dealer', 'insert', now() - interval '30 minutes'),
+        ('${id(4)}', NULL, 'user', 'insert', now() - interval '30 minutes'),
+        ('${id(4)}', 'user', 'dealer', 'update', now() - interval '29 minutes'),
+        ('${id(5)}', 'user', 'dealer', 'update', now() - interval '29 minutes'),
+        ('${id(3)}', 'dealer', 'admin', 'update', now() - interval '29 minutes')`)
+    expect(await roles(db)).toMatchObject({ evaluated: 5, fails: 2 })
+    expect((await events(db)).map((x: any) => `${x.detail.old_role}->${x.detail.new_role}`).sort()).toEqual(["dealer->admin", "user->dealer"])
+  }, 60_000)
+
+  it("R1: with the default role 'user', an insert of dealer is not a signup", async () => {
+    const db = await fresh()
+    await db.exec(`INSERT INTO public.app_settings(signup_default_role) VALUES ('user');
+      DELETE FROM public.fraud_guard_role_changes;
+      INSERT INTO public.fraud_guard_role_changes(user_id, old_role, new_role, op, changed_at) VALUES ('${U}', NULL, 'dealer', 'insert', now() - interval '30 minutes')`)
+    expect(await roles(db)).toMatchObject({ evaluated: 1, fails: 1 })
+  }, 60_000)
+
+  it("R1: an unrelated audit row, a wrong target role, or a subscription touch does not explain a change; a matching grant_admin does", async () => {
+    const db = await fresh()
+    const T = "now() - interval '30 minutes'"
+    await db.exec(`DELETE FROM public.fraud_guard_role_changes;
+      INSERT INTO public.fraud_guard_role_changes(user_id, old_role, new_role, op, changed_at) VALUES
+        ('${id(3)}', 'user', 'admin', 'update', ${T}),
+        ('${id(4)}', 'user', 'admin', 'update', ${T}),
+        ('${id(5)}', 'user', 'admin', 'update', ${T}),
+        ('${id(6)}', 'user', 'admin', 'update', ${T}),
+        ('${id(7)}', 'user', 'dealer', 'update', ${T});
+      INSERT INTO public.admin_audit_log(admin_id, action, target_user_id, new_value, created_at) VALUES
+        ('${id(9)}', 'wallet_credit', '${id(3)}', '{"role":"admin"}', ${T}),
+        ('${id(9)}', 'user_role_change', '${id(4)}', '{"role":"user"}', ${T}),
+        ('${id(9)}', 'grant_admin', '${id(6)}', '{"role":"admin"}', ${T});
+      INSERT INTO public.user_subscriptions(user_id, status, end_date, created_at, updated_at) VALUES
+        ('${id(5)}', 'active', now() + interval '9 days', ${T}, ${T}),
+        ('${id(7)}', 'cancelled', now() - interval '1 day', ${T}, ${T})`)
+    expect(await roles(db)).toMatchObject({ evaluated: 5, fails: 4 })
+    const who = (await db.query(`select c.user_id::text u from public.fraud_guard_role_changes c join public.fraud_guard_events e on e.subject_id = c.id::text order by 1`)).rows.map((r: any) => r.u)
+    expect(who).toEqual([id(3), id(4), id(5), id(7)])
   }, 60_000)
 
   it("R1: a signup as user or sub_agent is clean, an old dealer demotion with a still-active subscription is not", async () => {
