@@ -180,6 +180,11 @@ BEGIN
               THEN public.fraud_cases.signals
             ELSE public.fraud_cases.signals || jsonb_build_array(jsonb_build_object('rule', p_rule, 'reason', p_reason))
           END,
+          -- a case auto-cleared by the rule evaluators reopens when a rule fails on it again
+          status     = CASE WHEN public.fraud_cases.status = 'cleared' THEN 'shadow' ELSE public.fraud_cases.status END,
+          decision   = CASE WHEN public.fraud_cases.status = 'cleared' THEN NULL ELSE public.fraud_cases.decision END,
+          decided_by = CASE WHEN public.fraud_cases.status = 'cleared' THEN NULL ELSE public.fraud_cases.decided_by END,
+          decided_at = CASE WHEN public.fraud_cases.status = 'cleared' THEN NULL ELSE public.fraud_cases.decided_at END,
           updated_at = now();
   END IF;
 END

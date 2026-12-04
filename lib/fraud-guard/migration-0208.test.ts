@@ -33,7 +33,7 @@ describe("0208 migration text", () => {
     }
     // min_tier, floor_for, close_case, clear, settle + the six evaluators
     expect((c.match(/SECURITY DEFINER SET search_path = public/g) ?? []).length).toBe(11)
-    for (const sig of ["fraud_guard_clear(text, text, text)", "fraud_guard_settle(text, text, uuid, jsonb, jsonb, jsonb, jsonb)", "fraud_guard_close_case(text, text)", "fraud_guard_v(text, text, jsonb)"]) {
+    for (const sig of ["fraud_guard_clear(text, text, text, boolean)", "fraud_guard_settle(text, text, uuid, jsonb, jsonb, jsonb, jsonb)", "fraud_guard_close_case(text, text)", "fraud_guard_v(text, text, jsonb)"]) {
       expect(c).toContain(`REVOKE EXECUTE ON FUNCTION public.${sig} FROM PUBLIC, anon, authenticated`)
       expect(c).toContain(`GRANT EXECUTE ON FUNCTION public.${sig} TO service_role`)
     }
@@ -389,6 +389,33 @@ describe.skipIf(!PGliteCtor)("0208 in PGlite", () => {
     expect(e).toHaveLength(1)
     expect(e[0].rule).toBe("H4")
     expect((await db.query("select status from public.fraud_cases where subject_id = $1", [id(313)])).rows[0].status).toBe("shadow")
+  }, 60_000)
+
+  it("same pass: H1 clears while H4 newly fails, and the case stays shadow", async () => {
+    const db = await fresh()
+    await db.exec(`INSERT INTO public.orders(id, user_id, price, status, created_at) VALUES ('${id(314)}', '${U}', 5.0, 'completed', '${iso(60)}')`)
+    await evalOrders(db) // H1 fail only
+    await db.exec(`
+      INSERT INTO public.transactions(user_id, type, source, reference_id, amount) VALUES ('${U}', 'debit', 'data_purchase', '${id(314)}', 5.0);
+      UPDATE public.users SET is_suspended = true WHERE id = '${U}';`)
+    await evalOrders(db)
+    const e = await events(db)
+    expect(e.map((x: any) => x.rule)).toEqual(["H4"])
+    expect((await db.query("select status from public.fraud_cases where subject_id = $1", [id(314)])).rows[0].status).toBe("shadow")
+  }, 60_000)
+
+  it("re-fail: fail -> pass (cleared) -> fail reopens the case as shadow", async () => {
+    const db = await fresh()
+    await db.exec(`INSERT INTO public.orders(id, user_id, price, status, created_at) VALUES ('${id(315)}', '${U}', 5.0, 'completed', '${iso(60)}')`)
+    await evalOrders(db)
+    await db.exec(`INSERT INTO public.transactions(user_id, type, source, reference_id, amount) VALUES ('${U}', 'debit', 'data_purchase', '${id(315)}', 5.0)`)
+    await evalOrders(db)
+    const q = async () => (await db.query("select status, decision from public.fraud_cases where subject_id = $1", [id(315)])).rows[0]
+    expect((await q()).status).toBe("cleared")
+    await db.exec(`DELETE FROM public.transactions WHERE reference_id = '${id(315)}'`)
+    await evalOrders(db)
+    expect(await q()).toMatchObject({ status: "shadow", decision: null })
+    expect(await events(db)).toHaveLength(1)
   }, 60_000)
 
   it("fraud_guard_clear removes fail/unknown but keeps an exempt event", async () => {

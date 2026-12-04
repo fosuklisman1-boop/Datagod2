@@ -76,7 +76,8 @@ REVOKE EXECUTE ON FUNCTION public.fraud_guard_close_case(text, text) FROM PUBLIC
 GRANT EXECUTE ON FUNCTION public.fraud_guard_close_case(text, text) TO service_role;
 
 -- A rule now passes for this subject: drop its fail/unknown event (an exempt event stays) and close the shadow case if nothing else fails.
-CREATE OR REPLACE FUNCTION public.fraud_guard_clear(p_rule text, p_table text, p_id text) RETURNS void
+-- p_close = false lets a caller (fraud_guard_settle) clear several rules and close the case once, after every record is in.
+CREATE OR REPLACE FUNCTION public.fraud_guard_clear(p_rule text, p_table text, p_id text, p_close boolean DEFAULT true) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
 AS $fn$
 DECLARE
@@ -85,13 +86,13 @@ BEGIN
   DELETE FROM public.fraud_guard_events
    WHERE rule = p_rule AND subject_table = p_table AND subject_id = p_id AND verdict IN ('fail', 'unknown');
   GET DIAGNOSTICS v_deleted = ROW_COUNT;
-  IF v_deleted > 0 THEN
+  IF v_deleted > 0 AND p_close THEN
     PERFORM public.fraud_guard_close_case(p_table, p_id);
   END IF;
 END
 $fn$;
-REVOKE EXECUTE ON FUNCTION public.fraud_guard_clear(text, text, text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.fraud_guard_clear(text, text, text) TO service_role;
+REVOKE EXECUTE ON FUNCTION public.fraud_guard_clear(text, text, text, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.fraud_guard_clear(text, text, text, boolean) TO service_role;
 
 -- Verdict value used by the evaluators: NULL means the rule passes.
 CREATE OR REPLACE FUNCTION public.fraud_guard_v(p_verdict text, p_reason text, p_detail jsonb DEFAULT '{}'::jsonb) RETURNS jsonb
@@ -112,23 +113,25 @@ DECLARE
   v_v jsonb;
   v_fails int := 0;
   v_exempt int := 0;
-  v_nonfail boolean := false;
 BEGIN
+  -- every record first, then every clear, then one close: a clear can never close a case a later record would have kept open
   FOR i IN 1 .. 4 LOOP
     v_v := v_vals[i];
-    IF v_v IS NULL THEN
-      PERFORM public.fraud_guard_clear(v_rules[i], p_table, p_id);
-    ELSE
+    IF v_v IS NOT NULL THEN
       PERFORM public.fraud_guard_record(v_rules[i], p_table, p_id, p_user, v_v ->> 'verdict', v_v ->> 'reason', v_v -> 'detail');
       IF v_v ->> 'verdict' = 'fail' THEN
         v_fails := v_fails + 1;
-      ELSE
-        v_nonfail := true;
-        IF v_v ->> 'verdict' = 'exempt' THEN v_exempt := v_exempt + 1; END IF;
+      ELSIF v_v ->> 'verdict' = 'exempt' THEN
+        v_exempt := v_exempt + 1;
       END IF;
     END IF;
   END LOOP;
-  IF v_nonfail THEN PERFORM public.fraud_guard_close_case(p_table, p_id); END IF;
+  FOR i IN 1 .. 4 LOOP
+    IF v_vals[i] IS NULL THEN
+      PERFORM public.fraud_guard_clear(v_rules[i], p_table, p_id, false);
+    END IF;
+  END LOOP;
+  PERFORM public.fraud_guard_close_case(p_table, p_id);
   RETURN jsonb_build_object('fails', v_fails, 'exempt', v_exempt);
 END
 $fn$;
