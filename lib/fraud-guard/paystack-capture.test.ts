@@ -127,7 +127,7 @@ describe("recordDispute", () => {
     await recordDispute(db, d)
     expect(insert).toHaveBeenCalled()
     expect(rpc).toHaveBeenCalledWith("fraud_guard_record", {
-      p_rule: "C1", p_table: "wallet_payments", p_id: "wp1", p_user: "u1", p_verdict: "fail",
+      p_rule: "C1", p_table: "wallet_payments", p_id: "R9", p_user: "u1", p_verdict: "fail",
       p_reason: "payment disputed", p_detail: { event: "charge.dispute.create", status: "open" },
     })
     expect(alert.raise).toHaveBeenCalledWith({
@@ -146,6 +146,16 @@ describe("recordDispute", () => {
     const { db, rpc } = fakeDb()
     await recordDispute(db, d)
     expect(rpc).not.toHaveBeenCalled()
+  })
+
+  it("a duplicate delivery (23505) logs no warning and the alert path still runs, deduped by dispute_id", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    warn.mockClear()
+    const { db } = fakeDb({ insertError: { code: "23505", message: "duplicate key" } })
+    await recordDispute(db, d)
+    expect(warn).not.toHaveBeenCalled()
+    expect(alert.raise).toHaveBeenCalledTimes(1)
+    expect(alert.raise).toHaveBeenCalledWith(expect.objectContaining({ dedupeKey: "77", dedupeWindowMin: 1440 }))
   })
 
   it("never throws: insert throws, insert {error}, alert throws", async () => {

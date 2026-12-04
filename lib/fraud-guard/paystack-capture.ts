@@ -101,8 +101,9 @@ export async function recordDispute(db: Db, d: DisputeInfo): Promise<void> {
     try {
       const { data: pay } = await db.from("wallet_payments").select("id, user_id").eq("reference", d.reference).maybeSingle()
       if (pay?.id) {
+        // C1 here means "payment disputed", keyed on (wallet_payments, reference); deliberately outside the credit sweep, so it never auto-clears.
         const { error } = await db.rpc("fraud_guard_record", {
-          p_rule: "C1", p_table: "wallet_payments", p_id: String(pay.id), p_user: pay.user_id ?? null,
+          p_rule: "C1", p_table: "wallet_payments", p_id: d.reference, p_user: pay.user_id ?? null,
           p_verdict: "fail", p_reason: "payment disputed", p_detail: { event: d.event, status: d.status },
         })
         if (error) console.warn(`[FRAUD-GUARD] ${tag} not flagged: ${errMessage(error)}`)

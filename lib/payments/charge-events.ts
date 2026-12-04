@@ -1078,7 +1078,8 @@ export async function handleChargeSuccess(data: ChargeEventData): Promise<NextRe
     })
     .eq("id", paymentData.id)
 
-  // Fraud Guard (watch only): keep the non-sensitive channel/card fields. Paystack only (Hubtel payloads carry none).
+  // Fraud Guard (watch only): keep the non-sensitive channel/card fields. Runs for every Paystack wallet_payments
+  // completion that reaches this line (not only top-ups); Hubtel payloads carry none.
   // recordPaymentDetails swallows its own errors; the try/catch is a second guard so this can never reach the payment.
   if (!viaHubtel) {
     try {

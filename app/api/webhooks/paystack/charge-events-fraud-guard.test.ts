@@ -133,7 +133,7 @@ describe("charge.dispute.* events", () => {
     const res = await send(dispute("charge.dispute.create"))
     expect(res.status).toBe(200)
     expect(h.inserts.find(i => i.table === "payment_disputes")?.rows).toMatchObject({ dispute_id: "55", reference: REF, event: "charge.dispute.create", amount: 103 })
-    expect(h.rpc).toHaveBeenCalledWith("fraud_guard_record", expect.objectContaining({ p_rule: "C1", p_id: "wp1", p_user: "u1" }))
+    expect(h.rpc).toHaveBeenCalledWith("fraud_guard_record", expect.objectContaining({ p_rule: "C1", p_id: REF, p_user: "u1" }))
     expect(h.raise).toHaveBeenCalledWith(expect.objectContaining({ category: "payment_dispute", detail: { dispute_id: "55", reference: REF } }))
   })
 
