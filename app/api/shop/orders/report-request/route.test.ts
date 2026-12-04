@@ -71,6 +71,6 @@ describe("POST /api/shop/orders/report-request", () => {
     h.throws = true
     const res = await send(valid)
     expect(res.status).toBe(502)
-    expect((await res.json()).error).not.toMatch(/x$/)
+    expect(await res.json()).toEqual({ error: "Something went wrong, please try again" })
   })
 })

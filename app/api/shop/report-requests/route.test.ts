@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 const h = vi.hoisted(() => ({
   user: { id: "u1" } as { id: string } | null,
   myShop: { id: "shop-1" } as { id: string } | null,
-  ownIds: ["a", "b"] as string[],
+  orders: [] as Array<{ id: string; shop_id: string }>,
+  orderQueries: [] as any[],
   pending: [{ id: "r1" }] as any[],
   decide: { ok: true, reportReference: "RPT-2" } as any,
   decideCalls: [] as any[],
@@ -15,9 +16,16 @@ vi.mock("@/lib/supabase", () => ({
   supabaseAdmin: {
     auth: { getUser: async () => ({ data: { user: h.user }, error: h.user ? null : { message: "bad" } }) },
     from: (table: string) => {
+      const eqs: Array<[string, unknown]> = []
       const chain: any = {
-        select: () => chain, eq: () => chain,
-        in: async () => ({ data: h.ownIds.map((id) => ({ id })), error: null }),
+        select: () => chain,
+        eq: (c: string, v: unknown) => (eqs.push([c, v]), chain),
+        // Rows come from a fixture filtered by BOTH the eq filters and the requested ids.
+        in: async (_c: string, ids: string[]) => {
+          h.orderQueries.push({ eqs: [...eqs], ids })
+          const rows = h.orders.filter((o) => eqs.every(([c, v]) => (o as any)[c] === v) && ids.includes(o.id))
+          return { data: rows.map((o) => ({ id: o.id })), error: null }
+        },
         maybeSingle: async () => ({ data: h.myShop, error: null }),
       }
       return chain
@@ -44,7 +52,7 @@ const post = (body: unknown, token: string | null = "tok") =>
   POST(new Request("http://x", { method: "POST", body: JSON.stringify(body), headers: token ? { authorization: `Bearer ${token}` } : {} }) as any)
 
 beforeEach(() => {
-  Object.assign(h, { user: { id: "u1" }, myShop: { id: "shop-1" }, ownIds: ["a", "b"], decide: { ok: true, reportReference: "RPT-2" }, decideCalls: [], listCalls: [], verdictRefs: [] })
+  Object.assign(h, { user: { id: "u1" }, myShop: { id: "shop-1" }, orders: [{ id: "a", shop_id: "shop-1" }, { id: "b", shop_id: "shop-1" }, { id: "zzz", shop_id: "other-shop" }], orderQueries: [], decide: { ok: true, reportReference: "RPT-2" }, decideCalls: [], listCalls: [], verdictRefs: [] })
 })
 
 describe("/api/shop/report-requests", () => {
@@ -58,9 +66,10 @@ describe("/api/shop/report-requests", () => {
     expect(h.listCalls).toEqual([{ shopId: "shop-1" }])
   })
   it("eligibility only covers the owner's own orders and exposes no ids", async () => {
-    h.ownIds = ["a", "b"] // "zzz" belongs elsewhere: the shop-scoped query drops it
-    const res = await get("?eligibility=a,b,zzz")
+    const res = await get("?eligibility=a,b,zzz") // zzz belongs to another shop
     const body = await res.json()
+    expect(h.orderQueries).toEqual([{ eqs: [["shop_id", "shop-1"]], ids: ["a", "b", "zzz"] }])
+    expect(body.verdicts).not.toHaveProperty("zzz")
     expect(body).toEqual({ verdicts: { a: { eligible: true }, b: { eligible: false, reason: "too_soon" } } })
     expect(h.verdictRefs.map((r: any) => r.orderId)).toEqual(["a", "b"])
     expect(JSON.stringify(body)).not.toContain("TRK")
