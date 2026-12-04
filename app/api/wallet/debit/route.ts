@@ -1,7 +1,7 @@
 import { createClient } from "@supabase/supabase-js"
 import { requireCapability } from "@/lib/roles/require-capability"
 import { NextRequest, NextResponse } from "next/server"
-import { sendSMS } from "@/lib/sms-service"
+import { sendSMS, notifyAdmins } from "@/lib/sms-service"
 import { sendPushToUser } from "@/lib/push-service"
 import { customerTrackingService } from "@/lib/customer-tracking-service"
 import { checkPhoneVerified } from "@/lib/phone-verify-guard"
@@ -116,14 +116,21 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Payment amount mismatch" }, { status: 400 })
     }
 
+    if (shopOrder.payment_status === "processing") {
+      console.warn(`[WALLET-DEBIT] Order payment already in progress: ${orderId}`)
+      return NextResponse.json({ error: "Order already paid" }, { status: 409 })
+    }
+
     // Claim the order BEFORE debiting: a conditional compare-and-set of
-    // payment_status from the value we just read to 'completed'. Only one of
-    // two concurrent requests can win it, so the wallet is debited at most once
-    // per order. Any failure before the order is fully processed releases it.
+    // payment_status from the value we just read to 'processing' (NOT
+    // 'completed': the state-machine trigger forbids leaving 'completed', so a
+    // release would be impossible). Only one of two concurrent requests can win
+    // it, so the wallet is debited at most once per order. 'completed' is only
+    // written after the debit and the transaction row both succeeded.
     const priorPaymentStatus: string | null = shopOrder.payment_status ?? null
     let claimQuery = supabase
       .from("shop_orders")
-      .update({ payment_status: "completed", updated_at: new Date().toISOString() })
+      .update({ payment_status: "processing", updated_at: new Date().toISOString() })
       .eq("id", orderId)
     claimQuery = priorPaymentStatus === null
       ? claimQuery.is("payment_status", null)
@@ -143,7 +150,7 @@ export async function POST(request: NextRequest) {
         .from("shop_orders")
         .update({ payment_status: priorPaymentStatus, updated_at: new Date().toISOString() })
         .eq("id", orderId)
-        .eq("payment_status", "completed")
+        .eq("payment_status", "processing")
       if (releaseError) console.error(`[WALLET-DEBIT] Failed to release claim on order ${orderId}:`, releaseError)
     }
 
@@ -224,7 +231,7 @@ export async function POST(request: NextRequest) {
         console.log(`[WALLET-DEBIT] ✓ Amount verified: ${amount} GHS matches order total: ${shopOrder.total_price} GHS`)
 
         console.log("[WALLET-DEBIT] Marking shop order payment as completed...")
-        const { error: updateShopOrderError } = await supabase
+        const { data: markedPaid, error: updateShopOrderError } = await supabase
           .from("shop_orders")
           .update({
             payment_status: "completed",
@@ -232,9 +239,26 @@ export async function POST(request: NextRequest) {
             updated_at: new Date().toISOString(),
           })
           .eq("id", orderId)
+          .eq("payment_status", "processing")
+          .select("id")
 
-        if (updateShopOrderError) {
-          console.error("[WALLET-DEBIT] Failed to update shop order:", updateShopOrderError)
+        if (updateShopOrderError || !markedPaid || markedPaid.length !== 1) {
+          // Money is taken but the order isn't marked paid. Do NOT refund
+          // automatically (the order may still be fulfilled); alert admins.
+          console.error(`[WALLET-DEBIT] CRITICAL: debited but failed to mark order ${orderId} paid:`, updateShopOrderError)
+          try {
+            await notifyAdmins(
+              `Wallet debit taken but order not marked paid. Order ${orderId}, amount GHS ${Number(amount).toFixed(2)}. Check and complete or refund manually.`,
+              "wallet_debit_unmarked",
+              orderId,
+            )
+          } catch (alertError) {
+            console.error("[WALLET-DEBIT] Admin alert failed:", alertError)
+          }
+          return NextResponse.json(
+            { error: "Payment received but the order update failed. Please contact support." },
+            { status: 500 }
+          )
         } else {
           console.log("[WALLET-DEBIT] ✓ Shop order payment status updated to completed")
 

@@ -43,6 +43,10 @@ function builder(table: string) {
     if (op === "update") {
       if (h.updateError?.table === table) return { data: null, error: h.updateError.error }
       if (h.failNextUpdate?.(table, patch)) return { data: null, error: { message: "boom" } }
+      // prod trigger enforce_order_state_machine: 'completed' is terminal for payment_status
+      if (matched.some((r) => r.payment_status === "completed" && "payment_status" in patch && patch.payment_status !== "completed")) {
+        return { data: null, error: { code: "23514", message: "payment_status cannot leave completed" } }
+      }
       matched.forEach((r) => Object.assign(r, patch)) // atomic: sync compare-and-set
       return { data: wantRows ? matched.map((r) => ({ id: r.id })) : null, error: null }
     }
@@ -69,7 +73,11 @@ vi.mock("@supabase/supabase-js", () => ({
 }))
 vi.mock("@/lib/roles/require-capability", () => ({ requireCapability: vi.fn().mockResolvedValue(null) }))
 vi.mock("@/lib/phone-verify-guard", () => ({ checkPhoneVerified: vi.fn().mockResolvedValue({ allowed: true }) }))
-vi.mock("@/lib/sms-service", () => ({ sendSMS: vi.fn().mockResolvedValue({}) }))
+const notifyAdmins = vi.fn().mockResolvedValue(undefined)
+vi.mock("@/lib/sms-service", () => ({
+  sendSMS: vi.fn().mockResolvedValue({}),
+  notifyAdmins: (...a: unknown[]) => notifyAdmins(...a),
+}))
 vi.mock("@/lib/push-service", () => ({ sendPushToUser: vi.fn().mockResolvedValue({}) }))
 vi.mock("@/lib/customer-tracking-service", () => ({
   customerTrackingService: { trackCustomer: vi.fn().mockResolvedValue(null) },
@@ -218,6 +226,45 @@ describe("POST /api/wallet/debit verifies the order before moving money", () => 
     expect(h.db.shop_orders[0].payment_status).toBe("pending")
     const refund = h.rpcCalls.find((c) => c.fn === "credit_wallet_safely")
     expect(refund?.args).toMatchObject({ p_user_id: "user-1", p_amount: 10, p_reference_id: `refund-wallet-debit-${ORDER_ID}` })
+  })
+
+  it("insufficient balance leaves the order NOT completed (trigger forbids leaving completed)", async () => {
+    h.rpcImpl = () => ({ data: [], error: null })
+    await post({ amount: 10, orderId: ORDER_ID })
+    expect(h.db.shop_orders[0].payment_status).not.toBe("completed")
+    expect(h.db.shop_orders[0].payment_status).toBe("pending")
+  })
+
+  it("claim uses 'processing', never 'completed', before the money moves", async () => {
+    let seenDuringDebit: string | undefined
+    h.rpcImpl = (fn) => {
+      if (fn === "deduct_wallet") seenDuringDebit = h.db.shop_orders[0].payment_status
+      return fn === "deduct_wallet" ? { data: [{ old_balance: 100, new_balance: 90, new_total_spent: 10 }], error: null } : { data: null, error: null }
+    }
+    await post({ amount: 10, orderId: ORDER_ID })
+    expect(seenDuringDebit).toBe("processing")
+    expect(h.db.shop_orders[0].payment_status).toBe("completed")
+  })
+
+  it("an order already being paid ('processing') is refused with 409 and no debit", async () => {
+    h.db.shop_orders = [baseOrder({ payment_status: "processing" })]
+    const res = await post({ amount: 10, orderId: ORDER_ID })
+    expect(res.status).toBe(409)
+    expect(deductCalls()).toHaveLength(0)
+  })
+
+  it("final completed write failing after the debit alerts admins, does not refund, keeps the claim", async () => {
+    h.failNextUpdate = (t, p) => t === "shop_orders" && p.payment_status === "completed"
+    const res = await post({ amount: 10, orderId: ORDER_ID })
+    expect(res.status).toBe(500)
+    expect(deductCalls()).toHaveLength(1)
+    expect(h.rpcCalls.find((c) => c.fn === "credit_wallet_safely")).toBeUndefined()
+    expect(notifyAdmins).toHaveBeenCalledTimes(1)
+    const msg = String(notifyAdmins.mock.calls[0][0])
+    expect(msg).toContain(ORDER_ID)
+    expect(msg).toContain("10")
+    expect(msg).not.toContain("0240000000")
+    expect(h.db.shop_orders[0].payment_status).toBe("processing")
   })
 
   it("a failed order (not completed) can still be paid, as before; failed claim restores its prior status", async () => {
