@@ -283,6 +283,38 @@ export async function handleChargeSuccess(data: ChargeEventData): Promise<NextRe
 
     console.log("[WEBHOOK] Processing USSD shop token purchase:", shopTokenPurchase.id, "is_activation:", shopTokenPurchase.is_activation)
 
+    // Fraud Guard: the amount paid must cover the fee stored on the purchase (the charge is exactly that fee, and
+    // Hubtel passes the same pesewa figure). Without this, GH₵0.10 bought a paid activation. No stored fee = no basis.
+    const expectedGhs = Number(shopTokenPurchase.amount_paid)
+    if (!Number.isFinite(expectedGhs) || expectedGhs <= 0) {
+      console.warn("[WEBHOOK] USSD shop token purchase has no expected amount; amount not verified:", shopTokenPurchase.id)
+    } else {
+      const paidGhs = amount / 100
+      if (!(paidGhs + 0.01 >= expectedGhs)) {
+        console.error(`[WEBHOOK] USSD shop token purchase underpayment! Paid: ${paidGhs}, Expected: ${expectedGhs}`)
+        const { error: failErr } = await supabase
+          .from("ussd_shop_token_purchases")
+          .update({ payment_status: 'failed', updated_at: new Date().toISOString() })
+          .eq("id", shopTokenPurchase.id)
+          .eq("payment_status", 'pending')
+        if (failErr) {
+          console.error("[WEBHOOK] Failed to mark underpaid purchase failed:", failErr)
+          return NextResponse.json({ error: "DB update failed" }, { status: 500 })
+        }
+        try {
+          await notifyAdmins(
+            `Shop activation payment too low: expected GH₵${expectedGhs.toFixed(2)}, received GH₵${(Number.isFinite(paidGhs) ? paidGhs : 0).toFixed(2)} (ref ${reference})`,
+            "payment_mismatch",
+            undefined,
+            false,
+          )
+        } catch (notifyErr) {
+          console.warn("[WEBHOOK] Admin notify failed for underpaid shop purchase:", notifyErr)
+        }
+        return orderClosedResponse()
+      }
+    }
+
     const { error: statusErr } = await supabase
       .from("ussd_shop_token_purchases")
       .update({ payment_status: 'completed', updated_at: new Date().toISOString() })
