@@ -174,18 +174,28 @@ export default function ShopOrdersPage() {
       const headers = await authHeaders()
       const ids = completedOrderIds(list)
       const merged: Record<string, Verdict> = {}
-      for (const part of chunk(ids, ELIGIBILITY_CHUNK)) {
-        const res = await fetch(`/api/shop/report-requests?eligibility=${encodeURIComponent(part.join(","))}`, { headers })
-        if (!res.ok) continue
-        const body = await res.json()
-        Object.assign(merged, body?.verdicts ?? {})
-      }
+      let failed = false
+      await Promise.all(chunk(ids, ELIGIBILITY_CHUNK).map(async (part) => {
+        try {
+          const res = await fetch(`/api/shop/report-requests?eligibility=${encodeURIComponent(part.join(","))}`, { headers })
+          if (!res.ok) { failed = true; return }
+          const body = await res.json()
+          Object.assign(merged, body?.verdicts ?? {})
+        } catch {
+          failed = true
+        }
+      }))
+      if (failed) toast.error("Couldn't check some orders for reporting")
       setVerdicts(merged)
-      const reqRes = await fetch("/api/shop/report-requests", { headers })
-      if (reqRes.ok) setBuyerRequests((await reqRes.json())?.requests ?? [])
+      await loadRequests(headers)
     } catch (error) {
       console.error("Error loading report state:", error)
     }
+  }
+
+  const loadRequests = async (headers: Record<string, string>) => {
+    const reqRes = await fetch("/api/shop/report-requests", { headers })
+    if (reqRes.ok) setBuyerRequests((await reqRes.json())?.requests ?? [])
   }
 
   useEffect(() => {
@@ -233,9 +243,13 @@ export default function ShopOrdersPage() {
             ? body?.reportReference ? `Reported. Reference ${body.reportReference}` : "Reported"
             : "Request dismissed"
         )
+        const orderId = buyerRequests.find((r) => r.id === requestId)?.shopOrderId
+        if (decision === "confirm" && orderId) {
+          setVerdicts((v) => ({ ...v, [orderId]: { eligible: false, reason: "report_open" } }))
+        }
       }
-      // A failed confirm can mean the request was settled; always refresh.
-      await loadReportState(orders)
+      // A failed confirm can mean the request was settled; refresh the request list only.
+      await loadRequests(headers)
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Something went wrong, please try again")
     } finally {
@@ -274,6 +288,7 @@ export default function ShopOrdersPage() {
     return { total: filtered.length, pending, processing, completed, failed, reversed, revenue, profit }
   }, [filtered])
 
+  const hasRequests = buyerRequests.length > 0
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize))
   const pageOrders = filtered.slice((page - 1) * pageSize, page * pageSize)
 
@@ -392,15 +407,15 @@ export default function ShopOrdersPage() {
           </div>
         </div>
 
-        <div className="space-y-5 lg:grid lg:grid-cols-[minmax(0,1fr)_20rem] lg:items-start lg:gap-5 lg:space-y-0">
-        <div className="space-y-5 lg:order-1">
+        <div className={hasRequests ? "space-y-5 lg:grid lg:grid-cols-[minmax(0,1fr)_20rem] lg:items-start lg:gap-5 lg:space-y-0" : "space-y-5"}>
+        <div className="space-y-5">
         {/* Order History */}
         <div className="rounded-2xl border border-white/60 dark:border-white/5 bg-card p-4 sm:p-5 clay">
           <p className="text-sm font-bold text-foreground">Order History</p>
           {pageOrders.length === 0 ? (
             <p className="mt-4 py-8 text-center text-sm text-muted-foreground">No orders found matching your filters.</p>
           ) : (
-            <div className="mt-3 space-y-2 xl:grid xl:grid-cols-2 xl:gap-3 xl:space-y-0">
+            <div className={hasRequests ? "mt-3 space-y-2 xl:grid xl:grid-cols-2 xl:gap-3 xl:space-y-0" : "mt-3 space-y-2 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0"}>
               {pageOrders.map((o) => {
                 const meta = STATUS_META[o.status] || { label: o.status || "Unknown", badge: "bg-muted text-foreground" }
                 return (
@@ -449,9 +464,11 @@ export default function ShopOrdersPage() {
           </div>
         </div>
         </div>
-        <div className="lg:order-2">
-          <BuyerReportRequestsPanel requests={buyerRequests} busyId={decidingId} onDecide={handleDecide} />
-        </div>
+        {hasRequests && (
+          <div>
+            <BuyerReportRequestsPanel requests={buyerRequests} busyId={decidingId} onDecide={handleDecide} />
+          </div>
+        )}
         </div>
       </div>
     </DashboardLayout>
