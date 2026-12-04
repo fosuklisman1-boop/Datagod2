@@ -31,7 +31,12 @@ describe("0208 migration text", () => {
       expect(c).toMatch(new RegExp(`REVOKE EXECUTE ON FUNCTION public\\.fraud_guard_eval_${s}\\(timestamptz, text, int\\) FROM PUBLIC, anon, authenticated`))
       expect(c).toMatch(new RegExp(`GRANT EXECUTE ON FUNCTION public\\.fraud_guard_eval_${s}\\(timestamptz, text, int\\) TO service_role`))
     }
-    expect((c.match(/SECURITY DEFINER SET search_path = public/g) ?? []).length).toBe(8)
+    // min_tier, floor_for, close_case, clear, settle + the six evaluators
+    expect((c.match(/SECURITY DEFINER SET search_path = public/g) ?? []).length).toBe(11)
+    for (const sig of ["fraud_guard_clear(text, text, text)", "fraud_guard_settle(text, text, uuid, jsonb, jsonb, jsonb, jsonb)", "fraud_guard_close_case(text, text)", "fraud_guard_v(text, text, jsonb)"]) {
+      expect(c).toContain(`REVOKE EXECUTE ON FUNCTION public.${sig} FROM PUBLIC, anon, authenticated`)
+      expect(c).toContain(`GRANT EXECUTE ON FUNCTION public.${sig} TO service_role`)
+    }
   })
 })
 
@@ -58,12 +63,13 @@ const STUBS = `
   CREATE TABLE public.wallet_payments(id uuid DEFAULT gen_random_uuid(), reference text, order_id uuid, status text, amount numeric);
   CREATE TABLE public.payment_attempts(id uuid DEFAULT gen_random_uuid(), reference text, order_id uuid, status text, payment_type text);
   CREATE TABLE public.hubtel_transactions(order_table text, order_id uuid, paid_at timestamptz, amount_paid numeric);
-  CREATE TABLE public.hubtel_wallet_payments(order_table text, order_id uuid);
+  CREATE TABLE public.hubtel_wallet_payments(order_table text, order_id uuid, user_id uuid, state text DEFAULT 'debited');
+  CREATE TABLE public.user_shops(id uuid PRIMARY KEY, user_id uuid);
   CREATE TABLE public.leaderboard_deliveries(order_table text, order_id text);
   CREATE TABLE public.orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, price numeric, package_id uuid, status text, created_at timestamptz);
   CREATE TABLE public.shop_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), shop_id uuid, total_price numeric, package_id uuid, order_status text, payment_status text, created_at timestamp);
   CREATE TABLE public.api_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, price numeric, package_id uuid, status text, created_at timestamptz);
-  CREATE TABLE public.ussd_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), amount numeric, package_id uuid, paystack_reference text, order_status text, payment_status text, created_at timestamptz);
+  CREATE TABLE public.ussd_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), amount numeric, package_id uuid, paystack_reference text, shop_owner_id uuid, order_status text, payment_status text, created_at timestamptz);
   CREATE TABLE public.ussd_shop_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), amount numeric, package_id uuid, paystack_reference text, order_status text, payment_status text, created_at timestamptz);
   CREATE TABLE public.hubtel_data_orders(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, reference_code text, special_group_id uuid, payment_reference text,
     amount numeric, paid_amount numeric, cashback_amount numeric, status text, payment_status text, created_at timestamptz);
@@ -344,6 +350,110 @@ describe.skipIf(!PGliteCtor)("0208 in PGlite", () => {
     expect(last.done).toBe(true)
     expect(new Set(seen).size).toBe(7)
     expect(seen).toHaveLength(7)
+  }, 60_000)
+
+  it("fail -> pass: a debit that arrives late clears the event and closes the shadow case", async () => {
+    const db = await fresh()
+    await db.exec(`INSERT INTO public.orders(id, user_id, price, status, created_at) VALUES ('${id(311)}', '${U}', 5.0, 'completed', '${iso(60)}')`)
+    await evalOrders(db)
+    expect(await events(db)).toHaveLength(1)
+    expect((await db.query("select status from public.fraud_cases where subject_id = $1", [id(311)])).rows[0].status).toBe("shadow")
+    await db.exec(`INSERT INTO public.transactions(user_id, type, source, reference_id, amount) VALUES ('${U}', 'debit', 'data_purchase', '${id(311)}', 5.0)`)
+    await evalOrders(db)
+    expect(await events(db)).toHaveLength(0)
+    expect((await db.query("select status from public.fraud_cases where subject_id = $1", [id(311)])).rows[0].status).toBe("cleared")
+  }, 60_000)
+
+  it("a row that moves to refunded gets its fail cleared on the next evaluation", async () => {
+    const db = await fresh()
+    await db.exec(`INSERT INTO public.orders(id, user_id, price, status, created_at) VALUES ('${id(312)}', '${U}', 5.0, 'completed', '${iso(60)}')`)
+    await evalOrders(db)
+    expect(await events(db)).toHaveLength(1)
+    await db.exec(`UPDATE public.orders SET status = 'refunded' WHERE id = '${id(312)}'`)
+    const r = await evalOrders(db)
+    expect(r).toMatchObject({ evaluated: 1, fails: 0 })
+    expect(await events(db)).toHaveLength(0)
+    expect((await db.query("select status from public.fraud_cases where subject_id = $1", [id(312)])).rows[0].status).toBe("cleared")
+  }, 60_000)
+
+  it("a case stays open while another rule still fails on the subject", async () => {
+    const db = await fresh()
+    await db.exec(`
+      UPDATE public.users SET is_suspended = true WHERE id = '${U}';
+      INSERT INTO public.orders(id, user_id, price, status, created_at) VALUES ('${id(313)}', '${U}', 5.0, 'completed', '${iso(60)}')`)
+    await evalOrders(db) // H1 + H4
+    expect(await events(db)).toHaveLength(2)
+    await db.exec(`INSERT INTO public.transactions(user_id, type, source, reference_id, amount) VALUES ('${U}', 'debit', 'data_purchase', '${id(313)}', 5.0)`)
+    await evalOrders(db)
+    const e = await events(db)
+    expect(e).toHaveLength(1)
+    expect(e[0].rule).toBe("H4")
+    expect((await db.query("select status from public.fraud_cases where subject_id = $1", [id(313)])).rows[0].status).toBe("shadow")
+  }, 60_000)
+
+  it("fraud_guard_clear removes fail/unknown but keeps an exempt event", async () => {
+    const db = await fresh()
+    await db.exec(`
+      SELECT public.fraud_guard_record('H1','orders','x1',null,'fail','r','{}');
+      SELECT public.fraud_guard_record('H1','orders','x2',null,'exempt','prize','{}');
+      SELECT public.fraud_guard_clear('H1','orders','x1');
+      SELECT public.fraud_guard_clear('H1','orders','x2');`)
+    const e = await events(db)
+    expect(e.map((x: any) => x.subject_id)).toEqual(["x2"])
+  }, 60_000)
+
+  it("H2 after a role change is 'unknown' (role changed after order), with floor_basis current", async () => {
+    const db = await fresh()
+    await db.exec(`
+      INSERT INTO public.orders(id, user_id, price, package_id, status, created_at) VALUES ('${id(321)}', '${D}', 4.5, '${PKG}', 'completed', '${iso(120)}');
+      INSERT INTO public.transactions(user_id, type, source, reference_id, amount) VALUES ('${D}', 'debit', 'data_purchase', '${id(321)}', 4.5);
+      UPDATE public.users SET role = 'user' WHERE id = '${D}';`)
+    await evalOrders(db)
+    const e = await events(db)
+    expect(e).toHaveLength(1)
+    expect(e[0]).toMatchObject({ rule: "H2", verdict: "unknown", reason: "role changed after order" })
+    expect(e[0].detail.floor_basis).toBe("current")
+    expect((await db.query("select count(*)::int n from public.fraud_cases")).rows[0].n).toBe(0)
+  }, 60_000)
+
+  it("p_limit is clamped to 1..1000", async () => {
+    const db = await fresh()
+    await db.exec(`INSERT INTO public.orders(id, user_id, price, status, created_at) VALUES
+      ('${id(331)}', '${U}', 5.0, 'completed', '${iso(60)}'), ('${id(332)}', '${U}', 5.0, 'completed', '${iso(59)}')`)
+    const r = await evalOrders(db, "orders", [null, null], 0)
+    expect(r.evaluated).toBe(1)
+    expect(r.done).toBe(false) // a page of exactly the (clamped) limit is not the last page
+  }, 60_000)
+
+  it("SBR- only trusts the exact uppercase-hex shape", async () => {
+    const db = await fresh()
+    const orig = "abcdef01-0000-4000-8000-000000000341" // has letters, so lower and upper hex differ
+    const hex = orig.replace(/-/g, "")
+    await db.exec(`
+      INSERT INTO public.hubtel_data_orders(id, user_id, reference_code, amount, status, payment_status, created_at) VALUES
+        ('${orig}', '${U}', 'SB-O', 10.0, 'completed', 'paid', '${iso(120)}'),
+        ('${id(342)}', '${U}', 'SBR-${hex.toUpperCase()}', 10.0, 'completed', 'paid', '${iso(60)}'),
+        ('${id(343)}', '${U}', 'SBR-${hex.toUpperCase()}X', 10.0, 'completed', 'paid', '${iso(59)}'),
+        ('${id(344)}', '${U}', 'SBR-${hex}', 10.0, 'completed', 'paid', '${iso(58)}');
+      INSERT INTO public.transactions(user_id, type, source, reference_id, amount) VALUES ('${U}', 'debit', 'standard_bundle', 'SB-O', 10.0);`)
+    await evalOrders(db, "hubtel_data_orders")
+    const e = await events(db)
+    expect(e.find((x: any) => x.subject_id === id(342))).toMatchObject({ verdict: "exempt" })
+    expect(e.find((x: any) => x.subject_id === id(343))).toMatchObject({ rule: "H1", verdict: "fail" })
+    expect(e.find((x: any) => x.subject_id === id(344))).toMatchObject({ rule: "H1", verdict: "fail" })
+  }, 60_000)
+
+  it("hubtel_wallet_payments counts only debited/fulfilled; needs_review is not payment", async () => {
+    const db = await fresh()
+    await db.exec(`
+      INSERT INTO public.ussd_orders(id, amount, order_status, payment_status, created_at) VALUES
+        ('${id(351)}', 5.0, 'completed', 'completed', '${iso(60)}'), ('${id(352)}', 5.0, 'completed', 'completed', '${iso(59)}'),
+        ('${id(353)}', 5.0, 'completed', 'completed', '${iso(58)}');
+      INSERT INTO public.hubtel_wallet_payments(order_table, order_id, user_id, state) VALUES
+        ('ussd_orders', '${id(351)}', '${U}', 'debited'), ('ussd_orders', '${id(352)}', '${U}', 'fulfilled'), ('ussd_orders', '${id(353)}', '${U}', 'needs_review');`)
+    await evalOrders(db, "ussd_orders")
+    const e = await events(db)
+    expect(e.map((x: any) => x.subject_id)).toEqual([id(353)])
   }, 60_000)
 
   it("re-running the same window upserts instead of duplicating events", async () => {
