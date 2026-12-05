@@ -8,6 +8,7 @@ import { Bell, X, Check, CheckCircle2, Trash2, BellRing } from "lucide-react"
 import Link from "next/link"
 import { cn } from "@/lib/utils"
 import { supabase } from "@/lib/supabase"
+import { savePushSubscription } from "@/lib/push-subscribe-client"
 
 export function NotificationCenter() {
   const { user } = useAuth()
@@ -47,11 +48,7 @@ export function NotificationCenter() {
         userVisibleOnly: true,
         applicationServerKey: urlBase64ToUint8Array(vapidKey),
       })
-      await fetch('/api/push/subscribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ subscription, userId: user.id }),
-      })
+      await savePushSubscription(subscription)
     } catch (err) {
       console.warn('[Push] Enable failed:', err)
     } finally {

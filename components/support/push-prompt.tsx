@@ -5,6 +5,7 @@ import { Bell } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { supabase } from "@/lib/supabase"
 import { urlBase64ToUint8Array } from "@/lib/vapid-utils"
+import { savePushSubscription } from "@/lib/push-subscribe-client"
 import { isPushAvailable } from "@/lib/pwa-utils"
 
 /** Inline prompt shown while chatting without notifications. Mirrors the subscribe steps of PushOptInBanner. */
@@ -34,11 +35,7 @@ export function PushPrompt() {
                 userVisibleOnly: true,
                 applicationServerKey: urlBase64ToUint8Array(vapidKey),
               })
-              await fetch("/api/push/subscribe", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ subscription, userId: data.user.id }),
-              })
+              await savePushSubscription(subscription)
             }
           }
         }

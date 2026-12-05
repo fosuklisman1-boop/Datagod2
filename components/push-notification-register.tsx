@@ -3,6 +3,7 @@
 import { useEffect } from 'react'
 import { supabase } from '@/lib/supabase'
 import { urlBase64ToUint8Array } from '@/lib/vapid-utils'
+import { savePushSubscription } from '@/lib/push-subscribe-client'
 
 async function subscribeToPush(registration: ServiceWorkerRegistration, userId: string) {
   const vapidKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY
@@ -16,11 +17,8 @@ async function subscribeToPush(registration: ServiceWorkerRegistration, userId: 
     applicationServerKey: urlBase64ToUint8Array(vapidKey),
   })
 
-  await fetch('/api/push/subscribe', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ subscription, userId }),
-  })
+  // The server takes the user from the session token, so userId only gates whether we subscribe at all.
+  if (userId) await savePushSubscription(subscription)
 }
 
 export function PushNotificationRegister() {

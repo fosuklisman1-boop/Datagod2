@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react'
 import { Bell, X, Sparkles, Share, Plus } from 'lucide-react'
 import { supabase } from '@/lib/supabase'
 import { urlBase64ToUint8Array } from '@/lib/vapid-utils'
+import { savePushSubscription } from '@/lib/push-subscribe-client'
 import { isIOS, isStandalone, isPushAvailable } from '@/lib/pwa-utils'
 
 type BannerMode = 'push' | 'ios-install' | null
@@ -47,11 +48,7 @@ export function PushOptInBanner() {
                 userVisibleOnly: true,
                 applicationServerKey: urlBase64ToUint8Array(vapidKey),
               })
-              await fetch('/api/push/subscribe', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ subscription, userId: user.id }),
-              })
+              await savePushSubscription(subscription)
             }
           }
         }

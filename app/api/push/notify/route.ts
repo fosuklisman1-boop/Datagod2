@@ -8,7 +8,7 @@ export const runtime = 'nodejs'
 // title, body and click URL to every subscriber (security audit 2026-12-02).
 export async function POST(request: NextRequest) {
   const { isAdmin, errorResponse } = await verifyAdminAccess(request)
-  if (!isAdmin) return errorResponse
+  if (!isAdmin) return errorResponse ?? NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
   try {
     const { title, body, icon, data, userId } = await request.json()
