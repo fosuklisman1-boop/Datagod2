@@ -44,11 +44,12 @@ export async function POST(request: NextRequest) {
   // know it, and the failure path below would fail a live Hubtel payment's order. A failed read keeps today's path.
   const { data: payment, error: paymentErr } = await supabase
     .from("wallet_payments")
-    .select("payment_method")
+    .select("payment_method, order_id, status")
     .eq("reference", reference)
     .maybeSingle()
   if (paymentErr) console.error("[SUBMIT-OTP] payment lookup failed:", paymentErr.message)
-  if ((payment as { payment_method?: string | null } | null)?.payment_method === "hubtel") {
+  const paymentRow = (paymentErr ? null : payment) as PaymentRow | null
+  if (paymentRow?.payment_method === "hubtel") {
     return NextResponse.json({ success: false, error: "This payment does not need a code." }, { status: 400 })
   }
 
@@ -56,14 +57,14 @@ export async function POST(request: NextRequest) {
     const { status } = await submitOtp(reference, otp)
 
     if (status === "failed") {
-      await markFailed(orderId, orderType, reference)
+      await markFailed(orderId, orderType, reference, paymentRow)
       return NextResponse.json({ success: false, status, error: "That code was rejected. Please try again." })
     }
 
     return NextResponse.json({ success: true, status })
   } catch (err) {
     console.error("[SUBMIT-OTP] Error:", err)
-    await markFailed(orderId, orderType, reference)
+    await markFailed(orderId, orderType, reference, paymentRow)
     return NextResponse.json(
       { success: false, error: err instanceof Error ? err.message : "OTP submission failed" },
       { status: 500 }
@@ -71,7 +72,9 @@ export async function POST(request: NextRequest) {
   }
 }
 
-async function markFailed(orderId: string | null, orderType: string, reference: string): Promise<void> {
+type PaymentRow = { payment_method?: string | null; order_id?: string | null; status?: string | null }
+
+async function markFailed(orderId: string | null, orderType: string, reference: string, payment: PaymentRow | null): Promise<void> {
   try {
     if (isStorefrontOrderType(orderType)) {
       // Storefront bill / bundle: never fail the order (it stays pending + unpaid and can be paid again); only this
@@ -82,6 +85,12 @@ async function markFailed(orderId: string | null, orderType: string, reference: 
       return
     }
     if (orderId) {
+      // Security audit 2026-12-02: the body's orderId is untrusted (order ids leak through the public order search).
+      // Only fail the order this reference's still-pending payment was created for, and never a paid row.
+      if (!payment || payment.order_id !== orderId || payment.status !== "pending") {
+        console.warn("[SUBMIT-OTP] Not failing order: it is not this reference's pending payment")
+        return
+      }
       const table = orderType === "airtime" ? "airtime_orders"
         : orderType === "results_checker" ? "results_checker_orders"
         : orderType === "results_check_service" ? "results_check_requests"
@@ -93,8 +102,9 @@ async function markFailed(orderId: string | null, orderType: string, reference: 
         updateData.order_status = "failed"
       }
       await supabase.from(table).update(updateData).eq("id", orderId)
+        .not("payment_status", "in", "(completed,paid,refunded)")
     } else {
-      await supabase.from("wallet_payments").update({ status: "failed" }).eq("reference", reference)
+      await supabase.from("wallet_payments").update({ status: "failed" }).eq("reference", reference).eq("status", "pending")
     }
   } catch (err) {
     console.error("[SUBMIT-OTP] Failed to mark order/payment failed:", err)

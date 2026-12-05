@@ -10,7 +10,7 @@ const h = vi.hoisted(() => {
   }
   const chain = (table: string) => {
     const rec = (op: string) => (...args: unknown[]) => (state.ops.push({ table, op, args }), c)
-    const c: any = { select: rec("select"), eq: rec("eq"), update: rec("update"), in: rec("in") }
+    const c: any = { select: rec("select"), eq: rec("eq"), update: rec("update"), in: rec("in"), not: rec("not") }
     c.maybeSingle = async () => ({ data: state.rows[table] ?? null, error: null })
     c.then = (res: any, rej: any) => Promise.resolve({ data: null, error: null }).then(res, rej)
     return c
@@ -99,6 +99,8 @@ describe("submit-otp rejection for storefront bill / bundle orders", () => {
   })
 
   it("other order types keep failing the order as before", async () => {
+    // The order must be the one this reference's pending payment was made for (security audit 2026-12-02).
+    h.state.rows.wallet_payments = { status: "pending", payment_method: "paystack", order_id: "o1" }
     await post({ reference: REF, otp: "1", orderId: "o1", orderType: "airtime" })
     expect(h.state.ops).toContainEqual({ table: "airtime_orders", op: "update", args: [expect.objectContaining({ status: "failed", payment_status: "failed" })] })
   })
