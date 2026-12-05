@@ -8,6 +8,8 @@ const h = vi.hoisted(() => {
   const state = {
     payment: null as { payment_method?: string; order_id?: string | null; status?: string } | null,
     updates: [] as { table: string; patch: any; filters: any[][] }[],
+    // Other pending wallet_payments rows returned by a list query (select ... limit) for the same order.
+    otherPending: [] as { reference: string }[],
   }
   const chain = (table: string) => {
     const c: any = {}
@@ -17,9 +19,11 @@ const h = vi.hoisted(() => {
     for (const m of ["eq", "in", "not", "neq"]) c[m] = (...a: any[]) => (filters.push([m, ...a]), c)
     c.maybeSingle = async () => ({ data: table === "wallet_payments" ? state.payment : null, error: null })
     c.update = (p: any) => (patch = p, c)
+    c.limit = () => c
     c.then = (res: any, rej: any) => {
       if (patch) state.updates.push({ table, patch, filters })
-      return Promise.resolve({ data: null, error: null }).then(res, rej)
+      const data = !patch && table === "wallet_payments" ? state.otherPending : null
+      return Promise.resolve({ data, error: null }).then(res, rej)
     }
     return c
   }
@@ -46,6 +50,7 @@ const post = (body: Record<string, unknown>) =>
 beforeEach(() => {
   h.state.payment = null
   h.state.updates = []
+  h.state.otherPending = []
   throwing.on = false
   submitOtp.mockReset()
   submitOtp.mockImplementation(async () => ({ status: "success" }))
@@ -115,6 +120,13 @@ describe("payments/submit-otp: a rejected code only fails the order tied to this
     expect(u[0].table).toBe("shop_orders")
     expect(u[0].filters).toContainEqual(["eq", "id", "o1"])
     expect(u[0].filters).toContainEqual(["not", "payment_status", "in", "(completed,paid,refunded)"])
+  })
+
+  it("another pending payment exists for the same order (e.g. the real buyer's): the order is not touched", async () => {
+    h.state.payment = { payment_method: "paystack", order_id: "o1", status: "pending" }
+    h.state.otherPending = [{ reference: "REF-BUYER" }]
+    await post({ reference: "REF-ATTACKER", otp: "000000", orderId: "o1", orderType: "data" })
+    expect(orderUpdates()).toHaveLength(0)
   })
 
   it("no orderId: only a still-pending payment row is failed", async () => {

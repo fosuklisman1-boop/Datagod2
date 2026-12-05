@@ -91,6 +91,19 @@ async function markFailed(orderId: string | null, orderType: string, reference: 
         console.warn("[SUBMIT-OTP] Not failing order: it is not this reference's pending payment")
         return
       }
+      // Anyone can start their own payment against an order id, so a bad code must not fail an order while another
+      // payment for it (say, the real buyer's) is still pending. A lookup error also leaves the order alone.
+      const { data: others, error: othersErr } = await supabase
+        .from("wallet_payments")
+        .select("reference")
+        .eq("order_id", orderId)
+        .eq("status", "pending")
+        .neq("reference", reference)
+        .limit(1)
+      if (othersErr || (others && others.length > 0)) {
+        console.warn("[SUBMIT-OTP] Not failing order: another payment for it is pending or the check failed")
+        return
+      }
       const table = orderType === "airtime" ? "airtime_orders"
         : orderType === "results_checker" ? "results_checker_orders"
         : orderType === "results_check_service" ? "results_check_requests"
