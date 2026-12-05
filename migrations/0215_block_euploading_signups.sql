@@ -1,5 +1,6 @@
--- 0214: Block sign-ups from euploading.com.
--- (First committed as 0213; renumbered because 0213_kuntanii_report_requests landed on main at the same time.
+-- 0215: Block sign-ups from euploading.com.
+-- (First committed as 0213, then 0214; renumbered because 0213_kuntanii_report_requests and
+-- 0214_fraud_guard_bill_and_wa_shop_links landed on main at the same time.
 -- APPLIED TO PROD 2026-12-04.)
 --
 -- Security audit 2026-12-02: accounts on this throwaway domain ran a probing
