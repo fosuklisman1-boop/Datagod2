@@ -1,6 +1,6 @@
--- 0213_fraud_guard_bill_and_wa_shop_links.selftest.sql
--- Self-rolling-back check of migration 0213. For a prod dry run, concatenate it after the migration with BEGIN;/COMMIT;
--- removed. Always ends by raising SELFTEST_OK 0213 (or a FAIL message), after a NOTICE with the counts; nothing it does is kept.
+-- 0214_fraud_guard_bill_and_wa_shop_links.selftest.sql
+-- Self-rolling-back check of migration 0214. For a prod dry run, concatenate it after the migration with BEGIN;/COMMIT;
+-- removed. Always ends by raising SELFTEST_OK 0214 (or a FAIL message), after a NOTICE with the counts; nothing it does is kept.
 -- No nested BEGIN ... END blocks: the dry-run builder rejects any END; inside the self-test.
 DO $selftest$
 DECLARE
@@ -34,6 +34,6 @@ BEGIN
     RAISE EXCEPTION 'FAIL WhatsApp-shop unknown step missing';
   END IF;
 
-  RAISE NOTICE 'SELFTEST_COUNTS 0213 %', v_out::text;
-  RAISE EXCEPTION 'SELFTEST_OK 0213';
+  RAISE NOTICE 'SELFTEST_COUNTS 0214 %', v_out::text;
+  RAISE EXCEPTION 'SELFTEST_OK 0214';
 END $selftest$;

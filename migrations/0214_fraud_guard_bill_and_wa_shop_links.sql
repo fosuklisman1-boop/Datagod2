@@ -1,4 +1,4 @@
--- 0213_fraud_guard_bill_and_wa_shop_links.sql
+-- 0214_fraud_guard_bill_and_wa_shop_links.sql
 -- Fraud Guard R1 (watch-only), first-night fixes for two false H1 "no payment found" signals (2026-12-04/05):
 --   1. hubtel_bill_orders (0209): a bill paid through Hubtel USSD (bot) keeps its proof in hubtel_transactions
 --      (order_table 'hubtel_bill_orders', order_id = the bill id, paid_at set). The rule never read that table.
@@ -8,6 +8,8 @@
 --      the same verdict 0209 gives WhatsApp results-checker and AFA rows. No reference, or any other channel, still fails.
 -- Both functions are copies of the live ones with only those steps added (the ussd_shop SELECT also reads o.channel).
 -- Functions only, service role only.
+-- APPLIED on prod 2026-12-05 under the working number 0213 (renumbered after 0213_kuntanii_report_requests landed); the live
+-- function bodies carry "0213:" comments. Re-running this file is safe (CREATE OR REPLACE), but it is not needed.
 --
 -- PRE-CHECK:  select to_regprocedure('public.fraud_guard_eval_hubtel_bill_orders(timestamptz,text,int)'),
 --                    to_regprocedure('public.fraud_guard_eval_ussd_shop_orders(timestamptz,text,int)');   -- both NOT NULL
@@ -71,7 +73,7 @@ BEGIN
         IF NOT v_paid AND r.payment_reference IS NOT NULL THEN
           v_paid := EXISTS (SELECT 1 FROM public.hubtel_payments h WHERE h.reference = r.payment_reference AND h.status = 'paid');
         END IF;
-        -- 0213: Hubtel USSD (bot) payment, the bill's own paid hubtel_transactions row
+        -- 0214: Hubtel USSD (bot) payment, the bill's own paid hubtel_transactions row
         IF NOT v_paid THEN
           v_paid := EXISTS (SELECT 1 FROM public.hubtel_transactions h
                              WHERE h.order_table = 'hubtel_bill_orders' AND h.order_id = r.id AND h.paid_at IS NOT NULL);
@@ -138,7 +140,7 @@ BEGIN
                            WHERE h.order_table = 'ussd_shop_orders' AND h.order_id = r.id AND (h.paid_at IS NOT NULL OR coalesce(h.amount_paid, 0) > 0));
       END IF;
       IF NOT v_paid AND r.channel = 'whatsapp_shop' AND r.paystack_reference IS NOT NULL THEN
-        -- 0213: the WhatsApp shop bot's Paystack path writes no payment_attempts row; nothing durable to check, so watch-only 'unknown'
+        -- 0214: the WhatsApp shop bot's Paystack path writes no payment_attempts row; nothing durable to check, so watch-only 'unknown'
         v_h1 := public.fraud_guard_v('unknown', 'no durable gateway trace', jsonb_build_object('price', r.amount));
       ELSIF NOT v_paid THEN
         v_h1 := public.fraud_guard_v('fail', 'no payment found', jsonb_build_object('price', r.amount));

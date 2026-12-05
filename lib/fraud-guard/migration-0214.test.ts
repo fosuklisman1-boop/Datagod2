@@ -1,4 +1,4 @@
-// migrations/0213_fraud_guard_bill_and_wa_shop_links.sql and its self-test, run in PGlite (WASM Postgres). Nothing here touches a real database.
+// migrations/0214_fraud_guard_bill_and_wa_shop_links.sql and its self-test, run in PGlite (WASM Postgres). Nothing here touches a real database.
 // Two live false positives from the first watch-mode night (2026-12-04):
 //   * hubtel_bill_orders paid through Hubtel USSD (bot) carry their proof in hubtel_transactions, which the 0209 rule never read;
 //   * ussd_shop_orders from the WhatsApp shop bot (channel 'whatsapp_shop') are confirmed by the signed Paystack webhook but leave no
@@ -9,12 +9,12 @@ import { join } from "path"
 import { buildRunString, code } from "../ai-console/migration-0189-run"
 
 const read = (f: string) => readFileSync(join(process.cwd(), "migrations", f), "utf8").replace(/\r\n/g, "\n")
-const FILE = "0213_fraud_guard_bill_and_wa_shop_links.sql"
-const SELFTEST_FILE = "0213_fraud_guard_bill_and_wa_shop_links.selftest.sql"
+const FILE = "0214_fraud_guard_bill_and_wa_shop_links.sql"
+const SELFTEST_FILE = "0214_fraud_guard_bill_and_wa_shop_links.selftest.sql"
 const migration = () => read(FILE)
 const FNS = ["hubtel_bill_orders", "ussd_shop_orders"]
 
-describe("0213 migration text", () => {
+describe("0214 migration text", () => {
   it("is one transaction with timeouts and exactly one COMMIT", () => {
     const c = code(migration())
     expect(c).toMatch(/^BEGIN;\s*$/m)
@@ -26,7 +26,7 @@ describe("0213 migration text", () => {
   it("the run string has no COMMIT and ends by raising SELFTEST_OK", () => {
     const run = buildRunString(migration(), read(SELFTEST_FILE))
     expect(code(run)).not.toMatch(/\bCOMMIT\b/i)
-    expect(code(run).trimEnd()).toMatch(/RAISE EXCEPTION 'SELFTEST_OK 0213';\s*END\s*\$selftest\$;$/)
+    expect(code(run).trimEnd()).toMatch(/RAISE EXCEPTION 'SELFTEST_OK 0214';\s*END\s*\$selftest\$;$/)
   })
 
   it("keeps both evaluators SECURITY DEFINER with a pinned search_path and service-role-only execute", () => {
@@ -98,10 +98,10 @@ const evalSrc = async (db: any, src: string) =>
 const BILL_COLS = "id, user_id, reference_code, payment_reference, amount, paid_amount, status, payment_status, channel, created_at"
 const SHOP_COLS = "id, amount, paystack_reference, order_status, payment_status, channel, created_at"
 
-describe.skipIf(!PGliteCtor)("0213 in PGlite", () => {
+describe.skipIf(!PGliteCtor)("0214 in PGlite", () => {
   it("the self-rolling-back run string reports SELFTEST_OK", async () => {
     const db = await base()
-    await expect(db.exec(buildRunString(migration(), read(SELFTEST_FILE)))).rejects.toThrow(/^SELFTEST_OK 0213/)
+    await expect(db.exec(buildRunString(migration(), read(SELFTEST_FILE)))).rejects.toThrow(/^SELFTEST_OK 0214/)
   }, 60_000)
 
   it("bill: a bot bill paid through Hubtel (own paid hubtel_transactions row) is clean", async () => {
@@ -154,7 +154,7 @@ describe.skipIf(!PGliteCtor)("0213 in PGlite", () => {
     expect(await events(db)).toHaveLength(0)
   }, 60_000)
 
-  it("stale fails from before 0213 are replaced on the next run (bill cleared, WhatsApp shop downgraded to unknown, case closed)", async () => {
+  it("stale fails from before 0214 are replaced on the next run (bill cleared, WhatsApp shop downgraded to unknown, case closed)", async () => {
     const db = await base()
     await db.exec(`
       INSERT INTO public.hubtel_bill_orders(${BILL_COLS}) VALUES ('${id(21)}', NULL, 'BILL-21', 'HID-21', 30.0, 30.0, 'completed', 'paid', 'bots', '${iso(60)}');
