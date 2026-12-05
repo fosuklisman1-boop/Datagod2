@@ -165,7 +165,23 @@ describe.skipIf(!PGliteCtor)("0213 in PGlite", () => {
     await db.exec(migration())
     expect(await evalSrc(db, "hubtel_bill_orders")).toMatchObject({ fails: 0 })
     expect(await evalSrc(db, "ussd_shop_orders")).toMatchObject({ fails: 0 })
-    expect((await events(db)).filter((x: any) => x.verdict === "fail")).toHaveLength(0)
-    expect((await db.query("select count(*)::int n from public.fraud_cases where status not in ('cleared','closed')")).rows[0].n).toBe(0)
+    const after = await events(db)
+    expect(after.filter((x: any) => x.verdict === "fail")).toHaveLength(0)
+    expect(after).toContainEqual(expect.objectContaining({ subject_id: id(22), rule: "H1", verdict: "unknown", reason: "no durable gateway trace" }))
+    expect((await db.query("select count(*)::int n from public.fraud_cases where status = 'cleared'")).rows[0].n).toBe(2)
+    expect((await db.query("select count(*)::int n from public.fraud_cases where status <> 'cleared'")).rows[0].n).toBe(0)
+  }, 60_000)
+
+  it("ussd_shop: a WhatsApp-shop order WITH a real trace stays clean, and a WhatsApp-shop zero price still fails H5", async () => {
+    const db = await fresh()
+    await db.exec(`
+      INSERT INTO public.ussd_shop_orders(${SHOP_COLS}) VALUES
+        ('${id(31)}', 10.0, 'PS-REF-31', 'completed', 'completed', 'whatsapp_shop', '${iso(60)}'),
+        ('${id(32)}', 0, 'PS-REF-32', 'completed', 'completed', 'whatsapp_shop', '${iso(59)}');
+      INSERT INTO public.payment_attempts(reference, status, payment_type) VALUES ('PS-REF-31', 'completed', 'ussd_shop');`)
+    expect(await evalSrc(db, "ussd_shop_orders")).toMatchObject({ evaluated: 2, fails: 1 })
+    const e = await events(db)
+    expect(e.find((x: any) => x.subject_id === id(31))).toBeUndefined()
+    expect(e.find((x: any) => x.subject_id === id(32))).toMatchObject({ rule: "H5", verdict: "fail" })
   }, 60_000)
 })
