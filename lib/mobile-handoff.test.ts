@@ -1,29 +1,24 @@
 import { describe, expect, it } from "vitest"
-import { parseHandoff, isAppWebView } from "./mobile-handoff"
+import { parseHandoff, isAppWebView, handoffAction } from "./mobile-handoff"
 
 // Security audit 2026-12-02 (HIGH): /auth/mobile-handoff signed any browser into whatever account's tokens were in
 // the link (login CSRF: a victim could be quietly put in the attacker's account and top it up), and its own `next`
-// check let `/\evil.com` through.
-
-const b64url = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url")
-const jwt = (claims: object) => `${b64url({ alg: "HS256" })}.${b64url(claims)}.sig`
+// check let `/\evil.com` through. Now: only the app WebView takes tokens, and never over a different signed-in user.
 
 describe("parseHandoff", () => {
-  it("reads tokens, a safe next and the account email from the fragment", () => {
-    const at = jwt({ email: "owner@example.com", sub: "u1" })
-    const h = parseHandoff(`#access_token=${at}&refresh_token=r1&next=%2Fdashboard%2Fwallet`)
-    expect(h).toEqual({ accessToken: at, refreshToken: "r1", next: "/dashboard/wallet", email: "owner@example.com" })
+  it("reads tokens and a safe next from the fragment", () => {
+    expect(parseHandoff("#access_token=a1&refresh_token=r1&next=%2Fdashboard%2Fwallet"))
+      .toEqual({ accessToken: "a1", refreshToken: "r1", next: "/dashboard/wallet" })
   })
 
-  it("backslash and protocol-relative next fall back to /dashboard", () => {
-    for (const bad of ["/\\evil.com", "//evil.com", "https://evil.com", "/%5Cevil.com".replace("%5C", "\\")]) {
+  it("backslash, protocol-relative and absolute next fall back to /dashboard", () => {
+    for (const bad of ["/\\evil.com", "//evil.com", "https://evil.com"]) {
       expect(parseHandoff(`#access_token=a&refresh_token=b&next=${encodeURIComponent(bad)}`).next).toBe("/dashboard")
     }
   })
 
-  it("missing tokens give nulls; a garbage token gives no email", () => {
-    expect(parseHandoff("")).toMatchObject({ accessToken: null, refreshToken: null, next: "/dashboard", email: null })
-    expect(parseHandoff("#access_token=not-a-jwt&refresh_token=x").email).toBeNull()
+  it("missing tokens give nulls", () => {
+    expect(parseHandoff("")).toEqual({ accessToken: null, refreshToken: null, next: "/dashboard" })
   })
 })
 
@@ -32,5 +27,35 @@ describe("isAppWebView", () => {
     expect(isAppWebView({ ReactNativeWebView: { postMessage: () => {} } })).toBe(true)
     expect(isAppWebView({})).toBe(false)
     expect(isAppWebView(undefined)).toBe(false)
+  })
+})
+
+describe("handoffAction (before setSession)", () => {
+  const h = { accessToken: "a", refreshToken: "r", next: "/dashboard" }
+
+  it("an ordinary browser never takes tokens from a link: go to login", () => {
+    expect(handoffAction({ handoff: h, inApp: false })).toBe("login")
+  })
+
+  it("no tokens: go to login", () => {
+    expect(handoffAction({ handoff: { ...h, accessToken: null }, inApp: true })).toBe("login")
+  })
+
+  it("app WebView with tokens: sign in", () => {
+    expect(handoffAction({ handoff: h, inApp: true })).toBe("sign_in")
+  })
+})
+
+describe("keepHandoffSession (after setSession)", async () => {
+  const { keepHandoffSession } = await import("./mobile-handoff")
+  it("keeps it when nobody was signed in, or the same user was", () => {
+    expect(keepHandoffSession(null, "u1")).toBe(true)
+    expect(keepHandoffSession("u1", "u1")).toBe(true)
+  })
+  it("refuses a switch away from a different signed-in user (a handoff link clicked inside the app)", () => {
+    expect(keepHandoffSession("victim", "attacker")).toBe(false)
+  })
+  it("refuses when the new session has no user", () => {
+    expect(keepHandoffSession(null, null)).toBe(false)
   })
 })

@@ -5,70 +5,51 @@
 // Tokens travel in the URL FRAGMENT (never sent to the server or logged);
 // this page sets the Supabase session client-side and forwards to `next`.
 //
-// Security audit 2026-12-02: only the app WebView is signed in silently. In an ordinary browser the same link could
-// be someone else's tokens (login CSRF: the visitor would land in that account and might top it up), so the page asks
-// first and names the account.
+// Security audit 2026-12-02 (login CSRF): a link carrying someone's tokens could quietly sign a visitor into that
+// account. Now an ordinary browser never takes tokens from the link (it goes to the normal login page), and inside
+// the app WebView the handoff is refused when a different user was already signed in there.
 import { useEffect, useState } from "react"
 import { useRouter } from "next/navigation"
 import { supabase } from "@/lib/supabase"
-import { Button } from "@/components/ui/button"
-import { parseHandoff, isAppWebView, type Handoff } from "@/lib/mobile-handoff"
+import { parseHandoff, isAppWebView, handoffAction, keepHandoffSession } from "@/lib/mobile-handoff"
 
 export default function MobileHandoffPage() {
   const router = useRouter()
   const [error, setError] = useState<string | null>(null)
-  const [pending, setPending] = useState<Handoff | null>(null)
-  const [busy, setBusy] = useState(false)
-
-  const signIn = async (h: Handoff) => {
-    const { error: err } = await supabase.auth.setSession({ access_token: h.accessToken!, refresh_token: h.refreshToken! })
-    if (err) {
-      setError(err.message)
-      router.replace(`/auth/login?redirect=${encodeURIComponent(h.next)}`)
-      return
-    }
-    router.replace(h.next)
-  }
 
   useEffect(() => {
-    const h = parseHandoff(window.location.hash)
-    // Clear the fragment immediately so tokens never linger in history.
-    window.history.replaceState(null, "", window.location.pathname)
+    const run = async () => {
+      const h = parseHandoff(window.location.hash)
+      // Clear the fragment immediately so tokens never linger in history.
+      window.history.replaceState(null, "", window.location.pathname)
+      const toLogin = () => router.replace(`/auth/login?redirect=${encodeURIComponent(h.next)}`)
 
-    if (!h.accessToken || !h.refreshToken) {
-      router.replace(`/auth/login?redirect=${encodeURIComponent(h.next)}`)
-      return
+      if (handoffAction({ handoff: h, inApp: isAppWebView(window) }) === "login") {
+        toLogin()
+        return
+      }
+
+      const prior = await supabase.auth.getSession()
+      const priorUserId = prior.data.session?.user?.id ?? null
+
+      // setSession validates the tokens with Supabase (getUser / refresh), so this user id is server-verified.
+      const { data, error: err } = await supabase.auth.setSession({ access_token: h.accessToken!, refresh_token: h.refreshToken! })
+      if (err) {
+        setError(err.message)
+        toLogin()
+        return
+      }
+      const newUserId = data.session?.user?.id ?? data.user?.id ?? null
+      if (!keepHandoffSession(priorUserId, newUserId)) {
+        await supabase.auth.signOut({ scope: "local" })
+        setError("account mismatch")
+        toLogin()
+        return
+      }
+      router.replace(h.next)
     }
-    if (isAppWebView(window)) {
-      void signIn(h)
-      return
-    }
-    setPending(h)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    run()
   }, [router])
-
-  if (pending && !error) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-background p-6">
-        <div className="w-full max-w-sm space-y-4 rounded-xl border bg-card p-6 text-center shadow-sm">
-          <h1 className="text-lg font-semibold">Sign in to this account?</h1>
-          <p className="text-sm text-muted-foreground">
-            This link signs you in as{" "}
-            <span className="font-medium text-foreground break-all">{pending.email ?? "an unknown account"}</span>.
-            Only continue if this is your own account.
-          </p>
-          <div className="flex flex-col gap-2">
-            <Button disabled={busy} onClick={() => { setBusy(true); void signIn(pending) }}>
-              Continue
-            </Button>
-            <Button variant="outline" disabled={busy} onClick={() => router.replace("/auth/login")}>
-              Not me, cancel
-            </Button>
-          </div>
-        </div>
-      </div>
-    )
-  }
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-background">

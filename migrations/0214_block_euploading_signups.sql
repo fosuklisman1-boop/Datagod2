@@ -1,4 +1,6 @@
--- 0213: Block sign-ups from euploading.com.
+-- 0214: Block sign-ups from euploading.com.
+-- (First committed as 0213; renumbered because 0213_kuntanii_report_requests landed on main at the same time.
+-- APPLIED TO PROD 2026-12-04.)
 --
 -- Security audit 2026-12-02: accounts on this throwaway domain ran a probing
 -- campaign (forged admin role claims since 2026-11-19, 44 API keys, sandbox-only
