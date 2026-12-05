@@ -115,7 +115,7 @@ async function markFailed(orderId: string | null, orderType: string, reference: 
         updateData.order_status = "failed"
       }
       await supabase.from(table).update(updateData).eq("id", orderId)
-        .not("payment_status", "in", "(completed,paid,refunded)")
+        .or("payment_status.is.null,payment_status.not.in.(completed,paid,refunded)")
     } else {
       await supabase.from("wallet_payments").update({ status: "failed" }).eq("reference", reference).eq("status", "pending")
     }

@@ -33,8 +33,11 @@ export default function MobileHandoffPage() {
       const priorUserId = prior.data.session?.user?.id ?? null
       // Refuse before setSession, so a link for another account never overwrites the signed-in user's session.
       if (!handoffPrecheck(priorUserId, tokenSubject(h.accessToken))) {
+        // Never show the previous account (e.g. the app switched users and the WebView kept the old session), and
+        // never switch to the link's account either: sign this WebView out and use the normal login.
+        await supabase.auth.signOut({ scope: "local" })
         setError("account mismatch")
-        router.replace(h.next)
+        toLogin()
         return
       }
 

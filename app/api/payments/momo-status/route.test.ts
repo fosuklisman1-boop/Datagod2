@@ -10,7 +10,7 @@ const h = vi.hoisted(() => {
   }
   const chain = (table: string) => {
     const rec = (op: string) => (...args: unknown[]) => (state.ops.push({ table, op, args }), c)
-    const c: any = { select: rec("select"), eq: rec("eq"), update: rec("update"), in: rec("in"), not: rec("not"), neq: rec("neq"), limit: rec("limit") }
+    const c: any = { select: rec("select"), eq: rec("eq"), update: rec("update"), in: rec("in"), not: rec("not"), neq: rec("neq"), limit: rec("limit"), or: rec("or") }
     c.maybeSingle = async () => ({ data: state.rows[table] ?? null, error: null })
     c.then = (res: any, rej: any) => Promise.resolve({ data: null, error: null }).then(res, rej)
     return c

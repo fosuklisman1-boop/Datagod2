@@ -16,7 +16,7 @@ const h = vi.hoisted(() => {
     let patch: any = null
     const filters: any[][] = []
     c.select = () => c
-    for (const m of ["eq", "in", "not", "neq"]) c[m] = (...a: any[]) => (filters.push([m, ...a]), c)
+    for (const m of ["eq", "in", "not", "neq", "or"]) c[m] = (...a: any[]) => (filters.push([m, ...a]), c)
     c.maybeSingle = async () => ({ data: table === "wallet_payments" ? state.payment : null, error: null })
     c.update = (p: any) => (patch = p, c)
     c.limit = () => c
@@ -119,7 +119,7 @@ describe("payments/submit-otp: a rejected code only fails the order tied to this
     expect(u).toHaveLength(1)
     expect(u[0].table).toBe("shop_orders")
     expect(u[0].filters).toContainEqual(["eq", "id", "o1"])
-    expect(u[0].filters).toContainEqual(["not", "payment_status", "in", "(completed,paid,refunded)"])
+    expect(u[0].filters).toContainEqual(["or", "payment_status.is.null,payment_status.not.in.(completed,paid,refunded)"])
   })
 
   it("another pending payment exists for the same order (e.g. the real buyer's): the order is not touched", async () => {
