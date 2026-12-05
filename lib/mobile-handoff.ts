@@ -28,6 +28,28 @@ export function handoffAction(a: { handoff: Handoff; inApp: boolean }): "sign_in
 }
 
 /**
+ * The `sub` claim of a JWT, NOT verified. Only used to refuse early (so a mismatching link never overwrites the
+ * signed-in user's session); never used to decide that a session is acceptable.
+ */
+export function tokenSubject(token: string | null): string | null {
+  const part = token?.split(".")[1]
+  if (!part) return null
+  try {
+    const b64 = part.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(part.length / 4) * 4, "=")
+    const json = typeof atob === "function" ? atob(b64) : Buffer.from(b64, "base64").toString("utf8")
+    const sub = JSON.parse(json)?.sub
+    return typeof sub === "string" && sub ? sub : null
+  } catch {
+    return null
+  }
+}
+
+/** Before setSession: with someone signed in, the token must name that same user (else refuse, session untouched). */
+export function handoffPrecheck(priorUserId: string | null, tokenSub: string | null): boolean {
+  return priorUserId ? tokenSub === priorUserId : true
+}
+
+/**
  * After setSession, from the server-verified user: keep the session only when nobody else was signed in here
  * before. A different prior user means a handoff link was opened inside the app (not by the app), so refuse it.
  */

@@ -46,6 +46,22 @@ describe("handoffAction (before setSession)", () => {
   })
 })
 
+describe("tokenSubject (pre-check only, unverified)", async () => {
+  const { tokenSubject, handoffPrecheck: keepHandoffSessionPre } = await import("./mobile-handoff")
+  const b64url = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url")
+  it("reads sub from a JWT-shaped token, else null", () => {
+    expect(tokenSubject(`${b64url({ alg: "HS256" })}.${b64url({ sub: "u9" })}.sig`)).toBe("u9")
+    expect(tokenSubject("garbage")).toBeNull()
+    expect(tokenSubject(null)).toBeNull()
+  })
+  it("a prior user and a different token subject are refused before setSession", () => {
+    expect(keepHandoffSessionPre("victim", "attacker")).toBe(false)
+    expect(keepHandoffSessionPre("victim", null)).toBe(false)
+    expect(keepHandoffSessionPre("u1", "u1")).toBe(true)
+    expect(keepHandoffSessionPre(null, null)).toBe(true) // nobody signed in: setSession + the verified check decide
+  })
+})
+
 describe("keepHandoffSession (after setSession)", async () => {
   const { keepHandoffSession } = await import("./mobile-handoff")
   it("keeps it when nobody was signed in, or the same user was", () => {

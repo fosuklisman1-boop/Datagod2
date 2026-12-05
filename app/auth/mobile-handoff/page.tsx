@@ -11,7 +11,7 @@
 import { useEffect, useState } from "react"
 import { useRouter } from "next/navigation"
 import { supabase } from "@/lib/supabase"
-import { parseHandoff, isAppWebView, handoffAction, keepHandoffSession } from "@/lib/mobile-handoff"
+import { parseHandoff, isAppWebView, handoffAction, keepHandoffSession, tokenSubject, handoffPrecheck } from "@/lib/mobile-handoff"
 
 export default function MobileHandoffPage() {
   const router = useRouter()
@@ -31,6 +31,12 @@ export default function MobileHandoffPage() {
 
       const prior = await supabase.auth.getSession()
       const priorUserId = prior.data.session?.user?.id ?? null
+      // Refuse before setSession, so a link for another account never overwrites the signed-in user's session.
+      if (!handoffPrecheck(priorUserId, tokenSubject(h.accessToken))) {
+        setError("account mismatch")
+        router.replace(h.next)
+        return
+      }
 
       // setSession validates the tokens with Supabase (getUser / refresh), so this user id is server-verified.
       const { data, error: err } = await supabase.auth.setSession({ access_token: h.accessToken!, refresh_token: h.refreshToken! })
