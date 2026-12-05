@@ -232,6 +232,14 @@
     {
       "path": "/api/cron/mtn-strict-recheck",
       "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/fraud-guard-scan",
+      "schedule": "7 * * * *"
+    },
+    {
+      "path": "/api/cron/fraud-guard-digest",
+      "schedule": "0 6 * * *"
     }
   ]
 }

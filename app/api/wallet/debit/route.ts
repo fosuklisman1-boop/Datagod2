@@ -1,7 +1,7 @@
 import { createClient } from "@supabase/supabase-js"
 import { requireCapability } from "@/lib/roles/require-capability"
 import { NextRequest, NextResponse } from "next/server"
-import { sendSMS } from "@/lib/sms-service"
+import { sendSMS, notifyAdmins } from "@/lib/sms-service"
 import { sendPushToUser } from "@/lib/push-service"
 import { customerTrackingService } from "@/lib/customer-tracking-service"
 import { checkPhoneVerified } from "@/lib/phone-verify-guard"
@@ -71,19 +71,93 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: phoneGuard.error }, { status: 403 })
     }
 
-    const { amount, orderId, description } = await request.json()
+    const { amount: clientAmount, orderId, description } = await request.json()
 
     console.log("[WALLET-DEBIT] Request received:")
     console.log("  User:", user.id)
-    console.log("  Amount:", amount)
+    console.log("  Amount:", clientAmount)
     console.log("  Order ID:", orderId)
     console.log("  Description:", description)
 
-    if (!amount || amount <= 0) {
+    const clientAmountNum = typeof clientAmount === "number" || typeof clientAmount === "string" ? Number(clientAmount) : NaN
+    if (!Number.isFinite(clientAmountNum) || clientAmountNum <= 0) {
       return NextResponse.json(
         { error: "Invalid amount" },
         { status: 400 }
       )
+    }
+
+    if (!orderId || typeof orderId !== "string") {
+      return NextResponse.json({ error: "Order ID is required" }, { status: 400 })
+    }
+
+    // Verify the order BEFORE any money moves.
+    const { data: shopOrder, error: shopOrderError } = await supabase
+      .from("shop_orders")
+      .select("id, shop_id, profit_amount, parent_shop_id, parent_profit_amount, network, volume_gb, customer_phone, customer_email, customer_name, total_price, queue, payment_status, order_status")
+      .eq("id", orderId)
+      .maybeSingle()
+
+    if (shopOrderError) {
+      console.error("[WALLET-DEBIT] Order lookup error:", shopOrderError)
+      return NextResponse.json({ error: "Failed to verify order" }, { status: 500 })
+    }
+    if (!shopOrder) {
+      console.warn(`[WALLET-DEBIT] Order not found: ${orderId}`)
+      return NextResponse.json({ error: "Order not found" }, { status: 404 })
+    }
+    if (shopOrder.payment_status === "completed") {
+      console.warn(`[WALLET-DEBIT] Order already paid: ${orderId}`)
+      return NextResponse.json({ error: "Order already paid" }, { status: 409 })
+    }
+
+    const tolerance = 0.01 // Allow 1 pesewa tolerance for rounding
+    if (Math.abs(clientAmountNum - Number(shopOrder.total_price)) > tolerance) {
+      console.error(`[WALLET-DEBIT] AMOUNT MISMATCH! Debit: ${clientAmountNum}, Order Total: ${shopOrder.total_price}, Order ID: ${orderId}`)
+      return NextResponse.json({ error: "Payment amount mismatch" }, { status: 400 })
+    }
+    // Debit exactly the order's own total, never the client-supplied figure.
+    const amount = Number(shopOrder.total_price)
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return NextResponse.json({ error: "Invalid amount" }, { status: 400 })
+    }
+
+    if (shopOrder.payment_status === "processing") {
+      console.warn(`[WALLET-DEBIT] Order payment already in progress: ${orderId}`)
+      return NextResponse.json({ error: "Payment already in progress" }, { status: 409 })
+    }
+
+    // Claim the order BEFORE debiting: a conditional compare-and-set of
+    // payment_status from the value we just read to 'processing' (NOT
+    // 'completed': the state-machine trigger forbids leaving 'completed', so a
+    // release would be impossible). Only one of two concurrent requests can win
+    // it, so the wallet is debited at most once per order. 'completed' is only
+    // written after the debit and the transaction row both succeeded.
+    const priorPaymentStatus: string | null = shopOrder.payment_status ?? null
+    let claimQuery = supabase
+      .from("shop_orders")
+      .update({ payment_status: "processing", updated_at: new Date().toISOString() })
+      .eq("id", orderId)
+    claimQuery = priorPaymentStatus === null
+      ? claimQuery.is("payment_status", null)
+      : claimQuery.eq("payment_status", priorPaymentStatus)
+    const { data: claimed, error: claimError } = await claimQuery.select("id")
+    if (claimError) {
+      console.error("[WALLET-DEBIT] Order claim error:", claimError)
+      return NextResponse.json({ error: "Failed to process payment. Please try again." }, { status: 500 })
+    }
+    if (!claimed || claimed.length !== 1) {
+      console.warn(`[WALLET-DEBIT] Order claim lost (already being paid): ${orderId}`)
+      return NextResponse.json({ error: "Payment already in progress" }, { status: 409 })
+    }
+
+    const releaseClaim = async () => {
+      const { error: releaseError } = await supabase
+        .from("shop_orders")
+        .update({ payment_status: priorPaymentStatus, updated_at: new Date().toISOString() })
+        .eq("id", orderId)
+        .eq("payment_status", "processing")
+      if (releaseError) console.error(`[WALLET-DEBIT] Failed to release claim on order ${orderId}:`, releaseError)
     }
 
     // Atomic, race-safe deduction. deduct_wallet performs a single guarded
@@ -91,6 +165,26 @@ export async function POST(request: NextRequest) {
     // insufficient — so N concurrent debits can't each pass a stale-read check
     // and double-spend (the prior read-modify-write allowed exactly that).
     // Mirrors every other money path (orders/airtime/afa/ussd-shop).
+    // From here on any exception must be handled explicitly: before the debit
+    // the claim is released, after it admins are alerted (never refund blindly).
+    let debited = false
+    let newBalance = 0
+    let orderPaid = false // true once payment_status is 'completed': later steps are best-effort extras
+    const alertStuckPayment = async (why: string) => {
+      try {
+        await notifyAdmins(
+          `Wallet debit ${why}. Order ${orderId}, amount GHS ${Number(amount).toFixed(2)}. Check and complete or refund manually.`,
+          "wallet_debit_unmarked",
+          orderId,
+        )
+      } catch (alertError) {
+        console.error("[WALLET-DEBIT] Admin alert failed:", alertError)
+      }
+    }
+    const postDebitFailure = () =>
+      NextResponse.json({ error: "Payment received but the order update failed. Please contact support." }, { status: 500 })
+
+    try {
     console.log("[WALLET-DEBIT] Deducting amount (atomic)...")
     const { data: deductResult, error: deductError } = await supabase.rpc("deduct_wallet", {
       p_user_id: user.id,
@@ -99,6 +193,7 @@ export async function POST(request: NextRequest) {
 
     if (deductError) {
       console.error("[WALLET-DEBIT] Deduct RPC error:", deductError)
+      await releaseClaim()
       return NextResponse.json({ error: "Failed to update wallet" }, { status: 400 })
     }
 
@@ -106,12 +201,13 @@ export async function POST(request: NextRequest) {
     if (!deductRow) {
       // No row = insufficient balance (atomic check failed) or no wallet.
       console.warn("[WALLET-DEBIT] Insufficient balance (atomic)")
+      await releaseClaim()
       return NextResponse.json({ error: "Insufficient balance", required: amount }, { status: 400 })
     }
 
+    debited = true
     const currentBalance = Number(deductRow.old_balance)
-    const newBalance = Number(deductRow.new_balance)
-    const prevTotalSpent = Number(deductRow.new_total_spent) - amount
+    newBalance = Number(deductRow.new_balance)
     console.log("[WALLET-DEBIT] Deducted (atomic)")
 
     // Create debit transaction
@@ -133,6 +229,26 @@ export async function POST(request: NextRequest) {
 
     if (txError) {
       console.error("[WALLET-DEBIT] Transaction error:", txError)
+      // The wallet was already debited: give the money back and release the
+      // order so it can be paid again. credit_wallet_safely is idempotent per
+      // (user, reference), so the reference is unique PER ATTEMPT; a repeat
+      // would otherwise be swallowed as already_processed.
+      const { data: refundData, error: refundError } = await supabase.rpc("credit_wallet_safely", {
+        p_user_id: user.id,
+        p_amount: amount,
+        p_reference_id: `refund-wallet-debit-${orderId}-${crypto.randomUUID()}`,
+        p_description: "Order payment failed - refund",
+        p_source: "wallet_debit_refund",
+      })
+      const refundRow = Array.isArray(refundData) ? refundData[0] : refundData
+      if (refundError || !refundRow || refundRow.already_processed) {
+        // Nothing was actually credited. Do NOT release: money is stuck and
+        // the order must not be payable again until an admin sorts it out.
+        console.error(`[WALLET-DEBIT] REFUND NOT CREDITED after tx error for order ${orderId}:`, refundError ?? "already_processed/empty")
+        await alertStuckPayment("taken but ledger write and refund both failed")
+        return postDebitFailure()
+      }
+      await releaseClaim()
       return NextResponse.json(
         { error: "Failed to create transaction" },
         { status: 400 }
@@ -141,61 +257,33 @@ export async function POST(request: NextRequest) {
 
     // If this is a shop order payment via wallet, mark it as paid and handle profits
     if (orderId) {
-      console.log("[WALLET-DEBIT] Checking if order is a shop order...")
-      const { data: shopOrder, error: shopOrderError } = await supabase
-        .from("shop_orders")
-        .select("id, shop_id, profit_amount, parent_shop_id, parent_profit_amount, network, volume_gb, customer_phone, customer_email, customer_name, total_price, queue")
-        .eq("id", orderId)
-        .maybeSingle()
-
-      if (!shopOrderError && shopOrder) {
-        // CRITICAL SECURITY CHECK: Verify debit amount matches order total_price
-        const tolerance = 0.01 // Allow 1 pesewa tolerance for rounding
-        if (Math.abs(amount - shopOrder.total_price) > tolerance) {
-          console.error(`[WALLET-DEBIT] ❌ AMOUNT MISMATCH! Debit: ${amount}, Order Total: ${shopOrder.total_price}, Order ID: ${orderId}`)
-
-          // Refund the incorrectly debited amount (restore the pre-debit state
-          // captured atomically from deduct_wallet's returned old values).
-          await supabase
-            .from("wallets")
-            .update({
-              balance: currentBalance, // Restore original balance (old_balance)
-              total_spent: prevTotalSpent, // Restore original spent
-              updated_at: new Date().toISOString(),
-            })
-            .eq("user_id", user.id)
-
-          // Mark order as failed
-          await supabase
-            .from("shop_orders")
-            .update({
-              payment_status: "failed",
-              order_status: "failed",
-              updated_at: new Date().toISOString(),
-            })
-            .eq("id", orderId)
-
-          return NextResponse.json(
-            { error: "Payment amount mismatch - order cancelled" },
-            { status: 400 }
-          )
-        }
-
+      // The order was verified (exists, unpaid, amount matches) and claimed
+      // before the debit above; nothing left to re-check here.
+      if (shopOrder) {
         console.log(`[WALLET-DEBIT] ✓ Amount verified: ${amount} GHS matches order total: ${shopOrder.total_price} GHS`)
 
         console.log("[WALLET-DEBIT] Marking shop order payment as completed...")
-        const { error: updateShopOrderError } = await supabase
+        const { data: markedPaid, error: updateShopOrderError } = await supabase
           .from("shop_orders")
           .update({
             payment_status: "completed",
-            order_status: "pending", // Keep as pending for admin to process
+            // Keep as pending for admin to process, but never write over a terminal status:
+            // enforce_order_state_machine would refuse the whole update and leave the money taken.
+            ...(shopOrder.order_status === "completed" || shopOrder.order_status === "reversed" ? {} : { order_status: "pending" }),
             updated_at: new Date().toISOString(),
           })
           .eq("id", orderId)
+          .eq("payment_status", "processing")
+          .select("id")
 
-        if (updateShopOrderError) {
-          console.error("[WALLET-DEBIT] Failed to update shop order:", updateShopOrderError)
+        if (updateShopOrderError || !markedPaid || markedPaid.length !== 1) {
+          // Money is taken but the order isn't marked paid. Do NOT refund
+          // automatically (the order may still be fulfilled); alert admins.
+          console.error(`[WALLET-DEBIT] CRITICAL: debited but failed to mark order ${orderId} paid:`, updateShopOrderError)
+          await alertStuckPayment("taken but order not marked paid")
+          return postDebitFailure()
         } else {
+          orderPaid = true
           console.log("[WALLET-DEBIT] ✓ Shop order payment status updated to completed")
 
           // Push shop owner — wallet payment confirmed
@@ -585,6 +673,37 @@ export async function POST(request: NextRequest) {
       amount,
       reference: orderId,
     })
+    } catch (innerError) {
+      if (orderPaid) {
+        // The order is already paid and marked completed; only a follow-up step
+        // (push, tracking, fulfilment trigger, profit rows) threw. Do not tell the
+        // buyer it failed and do not alarm admins into a manual refund.
+        console.error(`[WALLET-DEBIT] Post-payment step threw for paid order ${orderId}:`, innerError)
+        try {
+          await notifyAdmins(
+            `Order ${orderId}: post-payment step failed; order is paid. Check profit/fulfilment records.`,
+            "wallet_debit_post_payment",
+            orderId,
+          )
+        } catch (alertError) {
+          console.error("[WALLET-DEBIT] Admin alert failed:", alertError)
+        }
+        return NextResponse.json({ success: true, newBalance, amount, reference: orderId })
+      }
+      if (debited) {
+        // Money is taken and the order is left 'processing' (or already paid):
+        // alert, keep the claim, never refund blindly.
+        console.error(`[WALLET-DEBIT] ✗ Exception after debit for order ${orderId}:`, innerError)
+        await alertStuckPayment("taken but processing threw")
+        return postDebitFailure()
+      }
+      console.error(`[WALLET-DEBIT] ✗ Exception before debit for order ${orderId}:`, innerError)
+      await releaseClaim()
+      return NextResponse.json(
+        { error: "Failed to process payment. Please try again." },
+        { status: 500 }
+      )
+    }
   } catch (error) {
     console.error("[WALLET-DEBIT] ✗ Error:", error)
     return NextResponse.json(

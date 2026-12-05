@@ -205,6 +205,10 @@ export async function POST(request: NextRequest) {
     )
     console.log(`[BULK-ORDERS] Found ${blacklistedPhones.size} blacklisted phone(s)`)
 
+    // One reference for the whole batch: stored on every order row, the debit transaction and the notification.
+    // The random suffix keeps two batches of one user in the same millisecond from sharing a reference.
+    const batchRef = `BULK-${Date.now()}-${crypto.randomUUID().replace(/-/g, "").slice(0, 6)}`
+
     // Build verified order records
     const ordersToInsert = orders.map((order: BulkOrderData) => {
       const pkg = packages?.find(p => normalizeSize(p.size) === order.volume_gb)
@@ -225,6 +229,7 @@ export async function POST(request: NextRequest) {
         price: verifiedPrice,
         status: "pending",
         queue: blacklistedPhones.has(order.phone_number) ? "blacklisted" : "default",
+        batch_reference: batchRef,
         created_at: new Date().toISOString(),
       }
     })
@@ -322,7 +327,7 @@ export async function POST(request: NextRequest) {
             title: "Bulk Orders Placed",
             message: `Your bulk order of ${orders.length} order(s) for ${network} network has been placed successfully. Total cost: ₵${totalCost.toFixed(2)}`,
             type: "order_update",
-            reference_id: `BULK-${Date.now()}`,
+            reference_id: batchRef,
             action_url: `/dashboard/my-orders`,
             read: false,
           },
@@ -346,7 +351,7 @@ export async function POST(request: NextRequest) {
           user_id: userId,
           type: "debit",
           amount: totalCost,
-          reference_id: `BULK-${Date.now()}`,
+          reference_id: batchRef,
           description: `Bulk order - ${orders.length} order(s) for ${network}`,
           source: "bulk_order",
           status: "completed",

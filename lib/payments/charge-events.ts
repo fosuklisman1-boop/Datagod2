@@ -12,6 +12,7 @@ import { sendPushToUser } from "@/lib/push-service"
 import { getInternalBaseUrl } from "@/lib/internal-url"
 import { notifyAdminsNewResultsCheckRequest } from "@/lib/results-checker-service"
 import { alertClosedOrderPayment, isClosedUnpaidShopOrder } from "./closed-order"
+import { recordPaymentDetails } from "@/lib/fraud-guard/paystack-capture"
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!
 const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY!
@@ -281,6 +282,38 @@ export async function handleChargeSuccess(data: ChargeEventData): Promise<NextRe
     }
 
     console.log("[WEBHOOK] Processing USSD shop token purchase:", shopTokenPurchase.id, "is_activation:", shopTokenPurchase.is_activation)
+
+    // Fraud Guard: the amount paid must cover the fee stored on the purchase (the charge is exactly that fee, and
+    // Hubtel passes the same pesewa figure). Without this, GH₵0.10 bought a paid activation. No stored fee = no basis.
+    const expectedGhs = Number(shopTokenPurchase.amount_paid)
+    if (!Number.isFinite(expectedGhs) || expectedGhs <= 0) {
+      console.warn("[WEBHOOK] USSD shop token purchase has no expected amount; amount not verified:", shopTokenPurchase.id)
+    } else {
+      const paidGhs = amount / 100
+      if (!(paidGhs + 0.01 >= expectedGhs)) {
+        console.error(`[WEBHOOK] USSD shop token purchase underpayment! Paid: ${paidGhs}, Expected: ${expectedGhs}`)
+        const { error: failErr } = await supabase
+          .from("ussd_shop_token_purchases")
+          .update({ payment_status: 'failed', updated_at: new Date().toISOString() })
+          .eq("id", shopTokenPurchase.id)
+          .eq("payment_status", 'pending')
+        if (failErr) {
+          console.error("[WEBHOOK] Failed to mark underpaid purchase failed:", failErr)
+          return NextResponse.json({ error: "DB update failed" }, { status: 500 })
+        }
+        try {
+          await notifyAdmins(
+            `Shop activation payment too low: expected GH₵${expectedGhs.toFixed(2)}, received GH₵${(Number.isFinite(paidGhs) ? paidGhs : 0).toFixed(2)} (ref ${reference})`,
+            "payment_mismatch",
+            undefined,
+            false,
+          )
+        } catch (notifyErr) {
+          console.warn("[WEBHOOK] Admin notify failed for underpaid shop purchase:", notifyErr)
+        }
+        return orderClosedResponse()
+      }
+    }
 
     const { error: statusErr } = await supabase
       .from("ussd_shop_token_purchases")
@@ -1077,6 +1110,17 @@ export async function handleChargeSuccess(data: ChargeEventData): Promise<NextRe
     })
     .eq("id", paymentData.id)
 
+  // Fraud Guard (watch only): keep the non-sensitive channel/card fields. Runs for every Paystack wallet_payments
+  // completion that reaches this line (not only top-ups); Hubtel payloads carry none.
+  // recordPaymentDetails swallows its own errors; the try/catch is a second guard so this can never reach the payment.
+  if (!viaHubtel) {
+    try {
+      await recordPaymentDetails(supabase, reference, data)
+    } catch {
+      /* never affects the payment */
+    }
+  }
+
   // Update payment_attempts
   try {
     await supabase
@@ -1387,30 +1431,88 @@ export async function handleChargeSuccess(data: ChargeEventData): Promise<NextRe
         ).catch((e: unknown) => console.warn("[WEBHOOK] Admin notify failed:", e))
         return orderClosedResponse()
       } else if (plan) {
-        // Update User Role
-        await supabase.from("users").update({ role: "dealer", updated_at: new Date().toISOString() }).eq("id", upgradeUserId)
-        await supabase.auth.admin.updateUserById(upgradeUserId, { user_metadata: { role: "dealer" } }).catch(() => {})
-
-        // Handle Subscription Record (Idempotent)
-        const { data: existingSub } = await supabase.from("user_subscriptions").select("id").eq("payment_reference", reference).maybeSingle()
-        if (!existingSub) {
+        // Order: replay check, subscription row, then the role. A replay must not touch the role, and a
+        // failed subscription insert must not leave a dealer with no record.
+        // A replay may heal a half-finished earlier attempt (paid active subscription, role still 'user'):
+        // role only, no SMS, no notification, no insert. Any other role is left alone.
+        // Heals only a recent (60 min), unexpired, active subscription owned by this user, so an admin who
+        // later set the user back to 'user' is not re-promoted. The row's updated_at is touched so the
+        // fraud rule (0210) sees the promotion as backed by a fresh subscription.
+        const healRoleOnReplay = async (
+          sub: { id?: string; user_id?: string; status?: string; end_date?: string; created_at?: string } | null,
+        ) => {
+          if (!sub || sub.user_id !== upgradeUserId || sub.status !== "active") return
+          const nowMs = Date.now()
+          const endMs = new Date(sub.end_date ?? "").getTime()
+          const createdMs = new Date(sub.created_at ?? "").getTime()
+          if (!(endMs > nowMs) || !(createdMs >= nowMs - 60 * 60 * 1000)) return
+          const { data: current } = await supabase.from("users").select("role").eq("id", upgradeUserId).maybeSingle()
+          if (current?.role !== "user") return
+          const { error: healError } = await supabase.from("users").update({ role: "dealer", updated_at: new Date().toISOString() }).eq("id", upgradeUserId).eq("role", "user")
+          if (healError) {
+            console.error(`[WEBHOOK] Dealer role heal failed: reference ${reference}: ${healError.message}`)
+            return
+          }
+          if (sub.id) await supabase.from("user_subscriptions").update({ updated_at: new Date().toISOString() }).eq("id", sub.id)
+        }
+        const subColumns = "id, user_id, status, end_date, created_at"
+        const { data: existingSub } = await supabase.from("user_subscriptions").select(subColumns).eq("payment_reference", reference).maybeSingle()
+        if (existingSub) {
+          await healRoleOnReplay(existingSub)
+          return alreadyProcessedResponse("completed")
+        }
+        {
+          // Lifetime plans (DIAMOND, duration_days 9999999) overshoot year 9999, which JS prints as an
+          // extended-year string Postgres rejects. Clamp to the last representable instant: never expires.
+          // An invalid duration (NaN) is not a lifetime plan: it counts as a failed insert below.
           const endDate = new Date()
           endDate.setDate(endDate.getDate() + plan.duration_days)
-          
-          // The role is already set. An insert failure leaves a dealer with no expiry; DIAMOND's
-          // end date (past year 9999) always fails this way, so this logs rather than alerts.
-          const { error: subscriptionInsertError } = await supabase.from("user_subscriptions").insert([{
-            user_id: upgradeUserId,
-            plan_id: planId,
-            start_date: new Date().toISOString(),
-            end_date: endDate.toISOString(),
-            status: "active",
-            payment_reference: reference,
-            amount_paid: amount / 100,
-          }])
-          if (subscriptionInsertError) {
-            console.error(`[WEBHOOK] Dealer subscription row not saved: reference ${reference}: ${subscriptionInsertError.message}`)
+          const maxEnd = new Date("9999-12-31T23:59:59.999Z")
+          const endIsValid = Number.isFinite(endDate.getTime())
+          if (endIsValid && endDate.getTime() > maxEnd.getTime()) endDate.setTime(maxEnd.getTime())
+
+          const subscriptionInsertError: { message: string; code?: string } | null = !endIsValid
+            ? { message: "invalid subscription end date (plan duration)" }
+            : (await supabase.from("user_subscriptions").insert([{
+                user_id: upgradeUserId,
+                plan_id: planId,
+                start_date: new Date().toISOString(),
+                end_date: endDate.toISOString(),
+                status: "active",
+                payment_reference: reference,
+                amount_paid: amount / 100,
+              }])).error
+          // 23505 with this reference's row present: a concurrent delivery saved it, already processed, no alert.
+          // Row not found (another constraint, or the read failed): that is a real failure, handled below.
+          if (subscriptionInsertError?.code === "23505") {
+            const { data: dupSub } = await supabase.from("user_subscriptions").select(subColumns).eq("payment_reference", reference).maybeSingle()
+            if (dupSub) {
+              await healRoleOnReplay(dupSub)
+              return alreadyProcessedResponse("completed")
+            }
           }
+          if (subscriptionInsertError) {
+            // Paid, but no subscription row: do not grant the role. 200 so the gateway stops retrying.
+            console.error(`[WEBHOOK] Dealer subscription row not saved, role NOT granted: reference ${reference}: ${subscriptionInsertError.message}`)
+            await notifyAdmins(
+              `Dealer upgrade paid but the subscription was not saved, so the role was NOT granted. User ${upgradeUserId}. Upgrade by hand or refund. Ref: ${reference}`,
+              "dealer_upgrade_subscription_failed",
+              reference,
+            ).catch((e: unknown) => console.warn("[WEBHOOK] Admin notify failed:", e))
+            return orderClosedResponse()
+          }
+
+          // Update User Role
+          const { error: roleUpdateError } = await supabase.from("users").update({ role: "dealer", updated_at: new Date().toISOString() }).eq("id", upgradeUserId)
+          if (roleUpdateError) {
+            console.error(`[WEBHOOK] Dealer role not saved after subscription: reference ${reference}: ${roleUpdateError.message}`)
+            await notifyAdmins(
+              `Dealer subscription saved but the role update failed. User ${upgradeUserId}. Set the role by hand. Ref: ${reference}`,
+              "dealer_upgrade_role_failed",
+              reference,
+            ).catch((e: unknown) => console.warn("[WEBHOOK] Admin notify failed:", e))
+          }
+          await supabase.auth.admin.updateUserById(upgradeUserId, { user_metadata: { role: "dealer" } }).catch(() => {})
 
           // Notify User
           await supabase.from("notifications").insert([{
