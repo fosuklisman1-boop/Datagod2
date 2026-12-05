@@ -4,11 +4,38 @@ import { supabaseAdmin as supabase } from "@/lib/supabase"
 import { DELIVERY_MODE_KEY, getDeliveryMode } from "@/lib/mtn-providers/kuntanii-provider"
 import { createKuntaniiClient } from "@/lib/mtn-providers/kuntanii-client"
 import { fileNotReceived, refreshDispute } from "@/lib/mtn-providers/kuntanii-disputes"
+import { loadReportVerdicts, refKey, type ReportBlock, type ReportRef } from "@/lib/kuntanii-report/eligibility"
+import { fileForOrder, fileForOrders } from "@/lib/kuntanii-report/file-for-order"
+import { decideRequest, listPendingRequests } from "@/lib/kuntanii-report/requests"
 
 export const dynamic = "force-dynamic"
+// report-orders files up to 50 supplier calls one after another.
+export const maxDuration = 300
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const MODES = ["normal", "instant"] as const
+const ORDER_TYPES = ["bulk", "shop", "api", "ussd", "ussd_shop"] as const
+const MAX_ELIGIBILITY_REFS = 200
+const MAX_BULK_REFS = 50
+
+function parseRef(v: any): ReportRef | null {
+  if (!v || typeof v !== "object") return null
+  if (!ORDER_TYPES.includes(v.orderType)) return null
+  if (typeof v.orderId !== "string" || !UUID_RE.test(v.orderId)) return null
+  return { orderType: v.orderType, orderId: v.orderId }
+}
+
+// Returns null when the list is missing, empty, over the limit, or holds an invalid ref.
+function parseRefs(v: any, max: number): ReportRef[] | null {
+  if (!Array.isArray(v) || v.length === 0 || v.length > max) return null
+  const out: ReportRef[] = []
+  for (const item of v) {
+    const ref = parseRef(item)
+    if (!ref) return null
+    out.push(ref)
+  }
+  return out
+}
 
 // Everything except phone_number (PII) and raised_by.
 const DISPUTE_COLUMNS =
@@ -120,6 +147,73 @@ export async function POST(request: NextRequest) {
         })
       }
       return NextResponse.json({ success: true, reportReference: result.reportReference })
+    }
+
+    if (body.action === "report-eligibility") {
+      const refs = parseRefs(body.refs, MAX_ELIGIBILITY_REFS)
+      if (!refs) {
+        return NextResponse.json({ error: `refs must be 1-${MAX_ELIGIBILITY_REFS} valid order references` }, { status: 400 })
+      }
+      const verdicts = await loadReportVerdicts(supabase as any, refs, "admin")
+      const out: Record<string, { eligible: boolean; reason?: ReportBlock }> = {}
+      for (const ref of refs) {
+        const key = refKey(ref)
+        const v = verdicts.get(key)
+        out[key] = !v ? { eligible: false, reason: "no_attempt" } : v.eligible ? { eligible: true } : { eligible: false, reason: v.reason }
+      }
+      return NextResponse.json({ verdicts: out })
+    }
+
+    if (body.action === "report-order") {
+      const ref = parseRef(body.ref)
+      if (!ref) return NextResponse.json({ error: "Invalid order reference" }, { status: 400 })
+      if (!userId) return NextResponse.json({ error: "Could not identify the admin" }, { status: 400 })
+      let result
+      try {
+        result = await fileForOrder({ ref, actor: "admin", actorUserId: userId })
+      } catch (error) {
+        console.error("[ADMIN-KUNTANII] report-order error:", (error as Error).message)
+        return NextResponse.json({ error: "Could not file the report" }, { status: 502 })
+      }
+      return NextResponse.json(result, { status: result.ok ? 200 : result.status })
+    }
+
+    if (body.action === "report-orders") {
+      const refs = parseRefs(body.refs, MAX_BULK_REFS)
+      if (!refs) {
+        return NextResponse.json({ error: `refs must be 1-${MAX_BULK_REFS} valid order references` }, { status: 400 })
+      }
+      if (!userId) return NextResponse.json({ error: "Could not identify the admin" }, { status: 400 })
+      try {
+        const results = await fileForOrders({ refs, actor: "admin", actorUserId: userId })
+        return NextResponse.json({ results })
+      } catch (error) {
+        console.error("[ADMIN-KUNTANII] report-orders error:", (error as Error).message)
+        return NextResponse.json({ error: "Could not file the reports" }, { status: 502 })
+      }
+    }
+
+    if (body.action === "report-requests") {
+      const requests = await listPendingRequests({})
+      return NextResponse.json({ requests })
+    }
+
+    if (body.action === "decide-request") {
+      if (typeof body.requestId !== "string" || !UUID_RE.test(body.requestId)) {
+        return NextResponse.json({ error: "Invalid requestId" }, { status: 400 })
+      }
+      if (body.decision !== "confirm" && body.decision !== "dismiss") {
+        return NextResponse.json({ error: "Invalid decision. Use: confirm, dismiss" }, { status: 400 })
+      }
+      if (!userId) return NextResponse.json({ error: "Could not identify the admin" }, { status: 400 })
+      const outcome = await decideRequest({
+        requestId: body.requestId,
+        decision: body.decision,
+        actor: "admin",
+        actorUserId: userId,
+      })
+      if (!outcome.ok) return NextResponse.json({ error: outcome.error }, { status: outcome.status })
+      return NextResponse.json({ success: true, ...(outcome.reportReference ? { reportReference: outcome.reportReference } : {}) })
     }
 
     if (body.action === "refresh-dispute") {

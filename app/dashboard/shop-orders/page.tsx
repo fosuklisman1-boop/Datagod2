@@ -13,6 +13,9 @@ import {
   CheckCircle2, XCircle, RotateCcw, Banknote, TrendingUp, ChevronLeft, ChevronRight,
 } from "lucide-react"
 import { toast } from "sonner"
+import { ReportNotReceivedButton } from "@/components/shop/report-not-received-button"
+import { BuyerReportRequestsPanel, type BuyerReportRequest } from "@/components/shop/buyer-report-requests-panel"
+import { chunk, completedOrderIds, ELIGIBILITY_CHUNK, isReported, reportFailureMessage, verdictFor, type Verdict } from "@/lib/kuntanii-report/owner-ui"
 
 type OrderType = "data" | "airtime" | "voucher"
 type DateRange = "today" | "7d" | "30d" | "all"
@@ -84,6 +87,10 @@ export default function ShopOrdersPage() {
   const [sourceFilter, setSourceFilter] = useState("all")
   const [page, setPage] = useState(1)
   const pageSize = 20
+  const [verdicts, setVerdicts] = useState<Record<string, Verdict>>({})
+  const [buyerRequests, setBuyerRequests] = useState<BuyerReportRequest[]>([])
+  const [reportingId, setReportingId] = useState<string | null>(null)
+  const [decidingId, setDecidingId] = useState<string | null>(null)
 
   useEffect(() => {
     if (!user) return
@@ -156,6 +163,100 @@ export default function ShopOrdersPage() {
     }
   }
 
+  const authHeaders = async (): Promise<Record<string, string>> => {
+    const { data: { session } } = await supabase.auth.getSession()
+    if (!session?.access_token) throw new Error("Please sign in again")
+    return { Authorization: `Bearer ${session.access_token}` }
+  }
+
+  const loadReportState = async (list: UnifiedOrder[]) => {
+    try {
+      const headers = await authHeaders()
+      const ids = completedOrderIds(list)
+      const merged: Record<string, Verdict> = {}
+      let failed = false
+      await Promise.all(chunk(ids, ELIGIBILITY_CHUNK).map(async (part) => {
+        try {
+          const res = await fetch(`/api/shop/report-requests?eligibility=${encodeURIComponent(part.join(","))}`, { headers })
+          if (!res.ok) { failed = true; return }
+          const body = await res.json()
+          Object.assign(merged, body?.verdicts ?? {})
+        } catch {
+          failed = true
+        }
+      }))
+      if (failed) toast.error("Couldn't check some orders for reporting")
+      setVerdicts(merged)
+      await loadRequests(headers)
+    } catch (error) {
+      console.error("Error loading report state:", error)
+    }
+  }
+
+  const loadRequests = async (headers: Record<string, string>) => {
+    const reqRes = await fetch("/api/shop/report-requests", { headers })
+    if (reqRes.ok) setBuyerRequests((await reqRes.json())?.requests ?? [])
+  }
+
+  useEffect(() => {
+    if (shop) void loadReportState(orders)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orders, shop])
+
+  const handleReport = async (orderId: string) => {
+    setReportingId(orderId)
+    try {
+      const headers = await authHeaders()
+      const res = await fetch(`/api/shop/orders/${orderId}/report-not-received`, { method: "POST", headers })
+      const body = await res.json().catch(() => null)
+      if (!res.ok) {
+        toast.error(reportFailureMessage(body, res.status))
+        if (body?.reported === true) {
+          setVerdicts((v) => ({ ...v, [orderId]: { eligible: false, reported: true } }))
+        }
+        return
+      }
+      toast.success(body?.reportReference ? `Reported. Reference ${body.reportReference}` : "Reported")
+      setVerdicts((v) => ({ ...v, [orderId]: { eligible: false, reported: true } }))
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Something went wrong, please try again")
+    } finally {
+      setReportingId(null)
+    }
+  }
+
+  const handleDecide = async (requestId: string, decision: "confirm" | "dismiss") => {
+    setDecidingId(requestId)
+    try {
+      const headers = await authHeaders()
+      const res = await fetch("/api/shop/report-requests", {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ requestId, decision }),
+      })
+      const body = await res.json().catch(() => null)
+      if (!res.ok) {
+        toast.error(reportFailureMessage(body, res.status))
+      } else {
+        toast.success(
+          decision === "confirm"
+            ? body?.reportReference ? `Reported. Reference ${body.reportReference}` : "Reported"
+            : "Request dismissed"
+        )
+        const orderId = buyerRequests.find((r) => r.id === requestId)?.shopOrderId
+        if (decision === "confirm" && orderId) {
+          setVerdicts((v) => ({ ...v, [orderId]: { eligible: false, reported: true } }))
+        }
+      }
+      // A failed confirm can mean the request was settled; refresh the request list only.
+      await loadRequests(headers)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Something went wrong, please try again")
+    } finally {
+      setDecidingId(null)
+    }
+  }
+
   const handleRefresh = () => { setRefreshing(true); loadData() }
 
   const networks = useMemo(() => {
@@ -187,6 +288,7 @@ export default function ShopOrdersPage() {
     return { total: filtered.length, pending, processing, completed, failed, reversed, revenue, profit }
   }, [filtered])
 
+  const hasRequests = buyerRequests.length > 0
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize))
   const pageOrders = filtered.slice((page - 1) * pageSize, page * pageSize)
 
@@ -305,13 +407,15 @@ export default function ShopOrdersPage() {
           </div>
         </div>
 
+        <div className={hasRequests ? "space-y-5 lg:grid lg:grid-cols-[minmax(0,1fr)_20rem] lg:items-start lg:gap-5 lg:space-y-0" : "space-y-5"}>
+        <div className="space-y-5">
         {/* Order History */}
         <div className="rounded-2xl border border-white/60 dark:border-white/5 bg-card p-4 sm:p-5 clay">
           <p className="text-sm font-bold text-foreground">Order History</p>
           {pageOrders.length === 0 ? (
             <p className="mt-4 py-8 text-center text-sm text-muted-foreground">No orders found matching your filters.</p>
           ) : (
-            <div className="mt-3 space-y-2 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0">
+            <div className={hasRequests ? "mt-3 space-y-2 xl:grid xl:grid-cols-2 xl:gap-3 xl:space-y-0" : "mt-3 space-y-2 lg:grid lg:grid-cols-2 lg:gap-3 lg:space-y-0"}>
               {pageOrders.map((o) => {
                 const meta = STATUS_META[o.status] || { label: o.status || "Unknown", badge: "bg-muted text-foreground" }
                 return (
@@ -323,6 +427,15 @@ export default function ShopOrdersPage() {
                       </div>
                       <Badge className={meta.badge}>{meta.label}</Badge>
                     </div>
+                    {o.type === "data" && o.status === "completed" && (isReported(verdictFor(verdicts, o.id)) || verdictFor(verdicts, o.id)?.eligible) && (
+                      <div className="mt-2">
+                        <ReportNotReceivedButton
+                          reported={isReported(verdictFor(verdicts, o.id))}
+                          busy={reportingId === o.id}
+                          onReport={() => handleReport(o.id)}
+                        />
+                      </div>
+                    )}
                     <div className="mt-2 flex items-center justify-between">
                       <span className="text-xs text-muted-foreground">{o.reference}</span>
                       <div className="text-right">
@@ -349,6 +462,13 @@ export default function ShopOrdersPage() {
               <ChevronRight className="h-4 w-4" />
             </button>
           </div>
+        </div>
+        </div>
+        {hasRequests && (
+          <div>
+            <BuyerReportRequestsPanel requests={buyerRequests} busyId={decidingId} onDecide={handleDecide} />
+          </div>
+        )}
         </div>
       </div>
     </DashboardLayout>

@@ -12,7 +12,7 @@ const tracker = storefront.slice(trackerStart)
 
 const PUBLIC_FIELDS = [
   "id", "type", "reference_code", "network", "volume_gb", "total_price",
-  "order_status", "payment_status", "created_at", "updated_at",
+  "order_status", "payment_status", "created_at", "updated_at", "can_report",
 ]
 const REMOVED = /customer_name|customer_email|customer_phone|beneficiary_phone|base_price|profit_amount/
 

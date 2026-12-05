@@ -10,6 +10,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
+import { bulkDisabled, MAX_BULK_REPORTS } from "@/lib/kuntanii-report/admin-ui"
 import { formatGb } from "@/lib/order-queue/confirm-summary"
 import type { SupplierOption } from "@/lib/order-queue/supplier-capability"
 
@@ -35,6 +36,10 @@ export type BulkActionBarProps = {
   onChangeStatus: (status: string) => void
   onExport: () => void
   onClear: () => void
+  /** Selected rows Kuntanii would accept a report for; the button is hidden at 0. Omit to hide it. */
+  reportCount?: number
+  reporting?: boolean
+  onReport?: () => void
 }
 
 /** Sticky bar at the bottom of the viewport while at least one row is selected. Presentational; the page owns state. */
@@ -49,6 +54,9 @@ export function BulkActionBar({
   onChangeStatus,
   onExport,
   onClear,
+  reportCount,
+  reporting,
+  onReport,
 }: BulkActionBarProps) {
   if (selectedCount === 0) return null
   return (
@@ -98,6 +106,19 @@ export function BulkActionBar({
           </DropdownMenuContent>
         </DropdownMenu>
 
+        {onReport && reportCount !== undefined && reportCount > 0 && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="gap-1"
+            onClick={onReport}
+            disabled={busy || reporting || bulkDisabled(reportCount)}
+            title={reportCount > MAX_BULK_REPORTS ? `Select ${MAX_BULK_REPORTS} or fewer to report at once` : undefined}
+          >
+            {reporting && <Loader2 className="h-4 w-4 animate-spin" />}
+            Report not received ({reportCount})
+          </Button>
+        )}
         <Button size="sm" variant="outline" className="gap-1" onClick={onExport} disabled={exporting}>
           {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileSpreadsheet className="h-4 w-4" />}
           Export

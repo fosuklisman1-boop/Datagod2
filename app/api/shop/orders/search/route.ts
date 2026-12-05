@@ -8,6 +8,37 @@ const supabase = createClient(supabaseUrl, serviceRoleKey)
 
 import { applyRateLimit } from "@/lib/rate-limiter"
 import { RATE_LIMITS } from "@/lib/rate-limit-config"
+import { loadReportVerdicts, refKey } from "@/lib/kuntanii-report/eligibility"
+
+/** Orders the buyer may ask the owner to report. Fails safe: any error means none. */
+async function reportableOrderIds(orderIds: string[]): Promise<Set<string>> {
+  const out = new Set<string>()
+  if (!orderIds.length) return out
+  try {
+    const verdicts = await loadReportVerdicts(
+      supabase as any,
+      orderIds.map((orderId) => ({ orderType: "shop" as const, orderId })),
+      "buyer",
+    )
+    const requested = new Set<string>()
+    for (let i = 0; i < orderIds.length; i += 200) {
+      const { data, error } = await supabase
+        .from("kuntanii_report_requests")
+        .select("shop_order_id")
+        .in("shop_order_id", orderIds.slice(i, i + 200))
+      if (error) throw new Error(error.message)
+      for (const r of (data as any[]) ?? []) requested.add(r.shop_order_id)
+    }
+    for (const id of orderIds) {
+      const v = verdicts.get(refKey({ orderType: "shop", orderId: id }))
+      if (v?.eligible && !requested.has(id)) out.add(id)
+    }
+    return out
+  } catch (error) {
+    console.error("[SHOP-ORDER-SEARCH] report eligibility failed:", error instanceof Error ? error.message.replace(/\d{7,}/g, "#") : "unknown")
+    return new Set<string>()
+  }
+}
 
 // Public endpoint (customers track orders by phone). It returns only what the tracking
 // screens show: never buyer details, cost, profit or internal references.
@@ -94,6 +125,8 @@ export async function POST(request: NextRequest) {
       .order("created_at", { ascending: false })
       .limit(200)
 
+    const reportable = await reportableOrderIds(((dataOrders as any[]) || []).map((o) => o.id))
+
     // Built field by field: a row can never carry an extra column into the response.
     const combinedOrders = [
       ...((dataOrders as any[]) || []).map(o => ({
@@ -107,6 +140,7 @@ export async function POST(request: NextRequest) {
         payment_status: o.payment_status,
         created_at: o.created_at,
         updated_at: o.updated_at,
+        can_report: reportable.has(o.id),
       })),
       ...((airtimeOrders as any[]) || []).map(o => ({
         id: o.id,
@@ -119,6 +153,7 @@ export async function POST(request: NextRequest) {
         payment_status: o.payment_status,
         created_at: o.created_at,
         updated_at: o.updated_at,
+        can_report: false,
       })),
     ].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
 
