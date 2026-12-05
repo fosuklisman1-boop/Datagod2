@@ -17,7 +17,7 @@
  *  - only real JPEG/PNG/WebP/GIF files (checked by file header) are migrated; anything else is skipped and reported
  */
 import { createClient } from "@supabase/supabase-js"
-import sharp from "sharp"
+import sharp, { type Metadata } from "sharp"
 import fs from "fs"
 import { parseImageDataUri } from "../lib/shop-logo-public"
 import { LOGO_BUCKET } from "../lib/shop-logo"
@@ -32,7 +32,7 @@ type Prepared =
 export async function prepareLogo(dataUri: string): Promise<Prepared> {
   const parsed = parseImageDataUri(dataUri)
   if (!parsed) return { ok: false, reason: "not a valid JPEG/PNG/WebP/GIF data URI" }
-  let meta: sharp.Metadata
+  let meta: Metadata
   try {
     meta = await sharp(parsed.bytes, { limitInputPixels: 100_000_000 }).metadata()
   } catch (e) {
